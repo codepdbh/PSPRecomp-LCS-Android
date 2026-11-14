@@ -53,6 +53,8 @@ android {
             // known yet, so only unencrypted VCS saves can be imported.
             buildConfigField "String", "GAME_ID", "\"ULUS10160\""
             buildConfigField "String", "SAVE_KEY", "\"\""
+            // SHA-256 of the decrypted executable the corpus was generated from; empty: not checked.
+            buildConfigField "String", "ELF_SHA256", "\"\""
             externalNativeBuild { cmake { arguments "-DPSPRECOMP_GUEST_TITLE=vcs" } }
         }
         lcs {
@@ -69,6 +71,8 @@ android {
             // a PSP or in PPSSPP (mode 3).
             buildConfigField "String", "GAME_ID", "\"ULUS10041\""
             buildConfigField "String", "SAVE_KEY", "\"70558ac5b3b7470cb0e0c271d0f5ba56\""
+            // The ELF inside ULUS10041's EBOOT.BIN (PPSSPP's dump of it adds 348 trailing bytes).
+            buildConfigField "String", "ELF_SHA256", "\"46d5fbdf2cd2c35e16acd8cf37280c871678aab66958c38b33c2f0925f7312f1\""
             externalNativeBuild { cmake { arguments "-DPSPRECOMP_GUEST_TITLE=lcs" } }
         }
     }

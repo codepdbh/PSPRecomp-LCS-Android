@@ -328,6 +328,12 @@ Java_com_psprecomp_vcs_MainActivity_nativeStartGame(JNIEnv *env, jclass,
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_psprecomp_vcs_MainActivity_nativeApplyGraphicsSettings(JNIEnv *, jclass) {
+    vcs::reload_vcs_image_options();
+    vcs::ge_gpu_backend_request_image_options_reload();
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_psprecomp_vcs_MainActivity_nativeSetPaused(JNIEnv *, jclass, jboolean paused) {
     vcs::set_game_paused(paused == JNI_TRUE);
 }

@@ -387,6 +387,43 @@ void apply_rendering_key(VcsConfiguration &config, const std::string &key,
             warning(config, line, "Rendering.SMAA expects true/false");
         return;
     }
+    if (key == "texturefilter" || key == "texturefiltering") {
+        const std::string mode = lowercase_copy(trim_copy(value));
+        if (mode == "auto" || mode == "game")
+            config.rendering.texture_filter = TextureFilterMode::Auto;
+        else if (mode == "linear" || mode == "bilinear" || mode == "smooth")
+            config.rendering.texture_filter = TextureFilterMode::Linear;
+        else if (mode == "nearest" || mode == "point")
+            config.rendering.texture_filter = TextureFilterMode::Nearest;
+        else
+            warning(config, line, "Rendering.TextureFilter expects Auto, Linear or Nearest");
+        return;
+    }
+    if (key == "mipmaps" || key == "mipmapping") {
+        if (!parse_bool(value, config.rendering.mipmaps))
+            warning(config, line, "Rendering.Mipmaps expects true/false");
+        return;
+    }
+    if (key == "fxaa") {
+        if (!parse_bool(value, config.rendering.fxaa))
+            warning(config, line, "Rendering.FXAA expects true/false");
+        return;
+    }
+    if (key == "upscaler" || key == "upscaling") {
+        const std::string mode = lowercase_copy(trim_copy(value));
+        if (mode == "bilinear" || mode == "linear" || mode == "default")
+            config.rendering.upscaler = Upscaler::Bilinear;
+        else if (mode == "fsr" || mode == "fsr1" || mode == "easu")
+            config.rendering.upscaler = Upscaler::Fsr;
+        else
+            warning(config, line, "Rendering.Upscaler expects Bilinear or FSR");
+        return;
+    }
+    if (key == "sharpening" || key == "sharpness") {
+        if (!parse_u32(value, 0u, 100u, config.rendering.sharpening))
+            warning(config, line, "Rendering.Sharpening must be between 0 and 100");
+        return;
+    }
     if (key == "anisotropicfiltering" || key == "anisotropy") {
         if (!parse_u32(value, 1u, 16u, config.rendering.anisotropic_filtering))
             warning(config, line, "Rendering.AnisotropicFiltering must be between 1 and 16");
@@ -841,6 +878,26 @@ void initialize_vcs_configuration(const std::filesystem::path &executable_direct
 
 const VcsConfiguration &vcs_configuration() {
     return global_configuration();
+}
+
+void reload_vcs_image_options() {
+    std::filesystem::path path;
+    if (const char *override_path = std::getenv("PSPRECOMP_CONFIG");
+        override_path != nullptr && *override_path != '\0') {
+        path = override_path;
+    } else {
+        path = global_configuration().executable_directory / "VCSNative.ini";
+    }
+    const VcsConfiguration loaded = load_vcs_configuration(path);
+    std::lock_guard<std::mutex> guard(global_configuration_mutex());
+    RenderingConfiguration &rendering = global_configuration().rendering;
+    rendering.texture_filter = loaded.rendering.texture_filter;
+    rendering.mipmaps = loaded.rendering.mipmaps;
+    rendering.anisotropic_filtering = loaded.rendering.anisotropic_filtering;
+    rendering.msaa = loaded.rendering.msaa;
+    rendering.fxaa = loaded.rendering.fxaa;
+    rendering.upscaler = loaded.rendering.upscaler;
+    rendering.sharpening = loaded.rendering.sharpening;
 }
 
 const char *display_resolution_mode_name(DisplayResolutionMode mode) noexcept {

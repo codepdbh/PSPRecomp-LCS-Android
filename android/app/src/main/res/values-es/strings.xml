@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="permission_needed">Permite acceso a archivos para leer el juego en Memoria interna/%1$s.</string>
-    <string name="game_not_found">No encuentro el juego en Memoria interna/%1$s/PSP_GAME.</string>
+    <string name="game_not_found">No encuentro el juego. Abre el menú (Atrás o ⚙) y elige tu imagen de disco en Imagen del juego (ISO), o copia el juego a Memoria interna/%1$s/PSP_GAME.</string>
 
     <string-array name="camera_sensitivity_labels">
         <item>Baja</item>
@@ -12,16 +12,6 @@
     </string-array>
 
     <string name="settings_title">Ajustes</string>
-    <string-array name="settings_items">
-        <item>Guardado de estado…</item>
-        <item>Resolución interna…</item>
-        <item>Velocidad (FPS)…</item>
-        <item>Sensibilidad de cámara…</item>
-        <item>Driver de GPU…</item>
-        <item>Importar partidas…</item>
-        <item>Editar posición de controles</item>
-        <item>Restablecer controles</item>
-    </string-array>
 
     <string name="resolution_psp">PSP original — %1$d×272 (gama baja)</string>
     <string name="resolution_performance">Rendimiento — %1$d×544 (más fluido)</string>
@@ -81,4 +71,89 @@
     <string name="import_saves_done">Importadas: %1$s</string>
     <string name="import_saves_none">No hay partidas de %1$s en esa carpeta.</string>
     <string name="import_saves_failed">Sin importar: %1$s</string>
+
+    <string name="menu_resume">Continuar</string>
+    <string name="menu_save_states">Guardado de estado…</string>
+    <string name="menu_graphics">Gráficos…</string>
+    <string name="menu_resolution">Resolución interna…</string>
+    <string name="menu_fps">Velocidad (FPS)…</string>
+    <string name="menu_controller">Botones del mando…</string>
+    <string name="menu_camera">Sensibilidad de cámara…</string>
+    <string name="menu_gpu_driver">Driver de GPU…</string>
+    <string name="menu_import_saves">Importar partidas…</string>
+    <string name="menu_game_image">Imagen del juego (ISO)…</string>
+    <string name="menu_edit_controls">Editar controles táctiles</string>
+    <string name="menu_reset_controls">Restablecer controles táctiles</string>
+    <string name="menu_quit">Salir</string>
+    <string name="quit_title">¿Salir del juego?</string>
+    <string name="quit_message">Se pierde lo que no hayas guardado.</string>
+
+    <string name="rom_title_first">Elige tu juego</string>
+    <string name="rom_title">Imagen del juego</string>
+    <string name="rom_message_first">Elige tu propia imagen de disco de %1$s (.iso o .cso). El juego se copia al almacenamiento de la app y su ejecutable se descifra por el camino; tarda un minuto y después la imagen ya no hace falta.\n\n¿Ya lo tienes en Memoria interna/%2$s? Usa esa carpeta.</string>
+    <string name="rom_message">Elige tu propia imagen de disco de %1$s (.iso o .cso) para volver a preparar el juego desde ella. Después el juego se reinicia.</string>
+    <string name="rom_choose">Elegir imagen…</string>
+    <string name="rom_use_folder">Usar carpeta</string>
+    <string name="rom_installing">Preparando el juego</string>
+    <string name="rom_checking">Comprobando la imagen…</string>
+    <string name="rom_progress">Copiando: %1$d de %2$d MB</string>
+    <string name="rom_installed">Juego listo.</string>
+    <string name="rom_installed_restart">Juego listo. Reiniciando…</string>
+    <string name="rom_failed_title">No se pudo preparar el juego</string>
+    <string name="rom_failed">No se pudo abrir la imagen: %1$s</string>
+    <string name="rom_not_psp">No es una imagen de disco de un juego de PSP.</string>
+    <string name="rom_wrong_game">Esta imagen es %1$s; esta app necesita %2$s.</string>
+    <string name="rom_decrypt_failed">No se pudo descifrar el ejecutable del juego: %1$s</string>
+    <string name="rom_wrong_version">Esta imagen de %1$s tiene un ejecutable distinto del que se usó para esta app, así que no puede funcionar aquí.</string>
+    <string name="rom_no_space">No hay espacio suficiente: hacen falta %1$d MB y quedan %2$d MB.</string>
+
+    <string name="import_saves_message_ppsspp">Importa tus partidas de %1$s desde PPSSPP, o desde cualquier carpeta con partidas de una PSP o de PPSSPP. Las partidas cifradas se descifran al importarlas. Si aquí ya hay una con el mismo nombre, se guarda una copia.\n\nDesde PPSSPP: el selector se abre en la carpeta SAVEDATA de PPSSPP; toca \"Usar esta carpeta\" y permite el acceso.</string>
+    <string name="import_ppsspp_title">Partidas de PPSSPP</string>
+    <string name="import_ppsspp_offer">PPSSPP está instalado. ¿Importar tus partidas de %1$s? El selector se abre en la carpeta SAVEDATA de PPSSPP; toca \"Usar esta carpeta\" y permite el acceso.</string>
+    <string name="import_ppsspp_button">Desde PPSSPP</string>
+
+    <string name="map_title">Botones del mando</string>
+    <string name="map_cross">Equis ✕</string>
+    <string name="map_circle">Círculo ○</string>
+    <string name="map_square">Cuadrado □</string>
+    <string name="map_triangle">Triángulo △</string>
+    <string name="map_up">Arriba</string>
+    <string name="map_down">Abajo</string>
+    <string name="map_left">Izquierda</string>
+    <string name="map_right">Derecha</string>
+    <string name="map_menu">Abrir menú</string>
+    <string name="map_unbound">sin asignar</string>
+    <string name="map_reset">Por defecto</string>
+    <string name="map_press">Pulsa el botón del mando para %1$s.</string>
+    <string name="map_clear">Quitar</string>
+
+    <string name="gfx_title">Gráficos</string>
+    <string name="gfx_texture_filter">Filtrado de texturas</string>
+    <string name="gfx_filter_auto">Automático (lo que pide el juego)</string>
+    <string name="gfx_filter_linear">Lineal (suave)</string>
+    <string name="gfx_filter_nearest">Vecino más cercano (píxeles nítidos)</string>
+    <string name="gfx_anisotropic">Filtrado anisotrópico</string>
+    <string name="gfx_msaa">Antialiasing (MSAA)</string>
+    <string name="gfx_fxaa">FXAA (posprocesado)</string>
+    <string name="gfx_upscaler">Escalado a la pantalla</string>
+    <string name="gfx_upscaler_bilinear">Bilineal</string>
+    <string name="gfx_upscaler_fsr">AMD FSR 1.0</string>
+    <string name="gfx_sharpening">Nitidez (AMD CAS)</string>
+    <string name="gfx_off">Desactivado</string>
+    <string name="gfx_on">Activado</string>
+    <string name="gfx_2x">2x</string>
+    <string name="gfx_4x">4x</string>
+    <string name="gfx_8x">8x</string>
+    <string name="gfx_16x">16x</string>
+    <string name="gfx_low">Baja</string>
+    <string name="gfx_medium">Media</string>
+    <string name="gfx_high">Alta</string>
+    <string name="gfx_save_failed">No se pudo guardar el ajuste.</string>
+    <string name="menu_touch_controls">Controles táctiles…</string>
+    <string name="touch_title">Controles táctiles</string>
+    <string name="touch_auto">Ocultar al usar un mando</string>
+    <string name="touch_always">Mostrar siempre</string>
+    <string name="touch_off">Desactivados (Atrás abre el menú)</string>
+    <string name="gfx_applies_live">Los cambios se aplican al volver al juego.</string>
+    <string name="gfx_mipmaps">Mipmaps (los del juego)</string>
 </resources>

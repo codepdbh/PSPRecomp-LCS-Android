@@ -2,7 +2,7 @@
 <!-- English: the default for every system language without its own values-xx folder. -->
 <resources>
     <string name="permission_needed">Allow file access so the game can be read from Internal storage/%1$s.</string>
-    <string name="game_not_found">Game not found in Internal storage/%1$s/PSP_GAME.</string>
+    <string name="game_not_found">Game not found. Open the menu (Back or ⚙) and pick your disc image under Game image (ISO), or copy the game to Internal storage/%1$s/PSP_GAME.</string>
 
     <string-array name="camera_sensitivity_labels">
         <item>Low</item>
@@ -13,16 +13,6 @@
     </string-array>
 
     <string name="settings_title">Settings</string>
-    <string-array name="settings_items">
-        <item>Save states…</item>
-        <item>Internal resolution…</item>
-        <item>Speed (FPS)…</item>
-        <item>Camera sensitivity…</item>
-        <item>GPU driver…</item>
-        <item>Import saves…</item>
-        <item>Edit control layout</item>
-        <item>Reset controls</item>
-    </string-array>
 
     <string name="resolution_psp">Original PSP — %1$d×272 (low end)</string>
     <string name="resolution_performance">Performance — %1$d×544 (smoother)</string>
@@ -82,4 +72,89 @@
     <string name="import_saves_done">Imported: %1$s</string>
     <string name="import_saves_none">No %1$s saves in that folder.</string>
     <string name="import_saves_failed">Not imported: %1$s</string>
+
+    <string name="menu_resume">Resume</string>
+    <string name="menu_save_states">Save states…</string>
+    <string name="menu_graphics">Graphics…</string>
+    <string name="menu_resolution">Internal resolution…</string>
+    <string name="menu_fps">Speed (FPS)…</string>
+    <string name="menu_controller">Controller mapping…</string>
+    <string name="menu_camera">Camera sensitivity…</string>
+    <string name="menu_gpu_driver">GPU driver…</string>
+    <string name="menu_import_saves">Import saves…</string>
+    <string name="menu_game_image">Game image (ISO)…</string>
+    <string name="menu_edit_controls">Edit touch controls</string>
+    <string name="menu_reset_controls">Reset touch controls</string>
+    <string name="menu_quit">Quit</string>
+    <string name="quit_title">Quit the game?</string>
+    <string name="quit_message">Anything you have not saved is lost.</string>
+
+    <string name="rom_title_first">Select your game</string>
+    <string name="rom_title">Game image</string>
+    <string name="rom_message_first">Pick your own %1$s disc image (.iso or .cso). The game is copied into the app\'s storage and its executable decrypted on the way, which takes a minute; after that the image is not needed.\n\nAlready set up in Internal storage/%2$s? Use that folder instead.</string>
+    <string name="rom_message">Pick your own %1$s disc image (.iso or .cso) to set the game up again from it. The game restarts afterwards.</string>
+    <string name="rom_choose">Choose image…</string>
+    <string name="rom_use_folder">Use folder</string>
+    <string name="rom_installing">Setting up the game</string>
+    <string name="rom_checking">Checking the image…</string>
+    <string name="rom_progress">Copying: %1$d of %2$d MB</string>
+    <string name="rom_installed">Game ready.</string>
+    <string name="rom_installed_restart">Game ready. Restarting…</string>
+    <string name="rom_failed_title">Could not set the game up</string>
+    <string name="rom_failed">Could not open the image: %1$s</string>
+    <string name="rom_not_psp">This is not a PSP game disc image.</string>
+    <string name="rom_wrong_game">This image is %1$s; this app needs %2$s.</string>
+    <string name="rom_decrypt_failed">Could not decrypt the game\'s executable: %1$s</string>
+    <string name="rom_wrong_version">This %1$s image has a different executable from the one this app was built from, so it cannot run here.</string>
+    <string name="rom_no_space">Not enough free space: %1$d MB needed, %2$d MB free.</string>
+
+    <string name="import_saves_message_ppsspp">Import your %1$s saves from PPSSPP, or from any folder with saves from a PSP or PPSSPP. Encrypted saves are decrypted on the way in. A save with the same name here is kept in a backup.\n\nFrom PPSSPP: the folder picker opens on PPSSPP\'s SAVEDATA folder; tap \"Use this folder\" and allow access.</string>
+    <string name="import_ppsspp_title">Saves from PPSSPP</string>
+    <string name="import_ppsspp_offer">PPSSPP is installed. Import your %1$s saves from it? The folder picker opens on PPSSPP\'s SAVEDATA folder; tap \"Use this folder\" and allow access.</string>
+    <string name="import_ppsspp_button">From PPSSPP</string>
+
+    <string name="map_title">Controller mapping</string>
+    <string name="map_cross">Cross ✕</string>
+    <string name="map_circle">Circle ○</string>
+    <string name="map_square">Square □</string>
+    <string name="map_triangle">Triangle △</string>
+    <string name="map_up">Up</string>
+    <string name="map_down">Down</string>
+    <string name="map_left">Left</string>
+    <string name="map_right">Right</string>
+    <string name="map_menu">Open menu</string>
+    <string name="map_unbound">not set</string>
+    <string name="map_reset">Defaults</string>
+    <string name="map_press">Press the controller button for %1$s.</string>
+    <string name="map_clear">Clear</string>
+
+    <string name="gfx_title">Graphics</string>
+    <string name="gfx_texture_filter">Texture filtering</string>
+    <string name="gfx_filter_auto">Auto (as the game asks)</string>
+    <string name="gfx_filter_linear">Linear (smooth)</string>
+    <string name="gfx_filter_nearest">Nearest (sharp pixels)</string>
+    <string name="gfx_anisotropic">Anisotropic filtering</string>
+    <string name="gfx_msaa">Anti-aliasing (MSAA)</string>
+    <string name="gfx_fxaa">FXAA (post-processing)</string>
+    <string name="gfx_upscaler">Upscaling to the screen</string>
+    <string name="gfx_upscaler_bilinear">Bilinear</string>
+    <string name="gfx_upscaler_fsr">AMD FSR 1.0</string>
+    <string name="gfx_sharpening">Sharpening (AMD CAS)</string>
+    <string name="gfx_off">Off</string>
+    <string name="gfx_on">On</string>
+    <string name="gfx_2x">2x</string>
+    <string name="gfx_4x">4x</string>
+    <string name="gfx_8x">8x</string>
+    <string name="gfx_16x">16x</string>
+    <string name="gfx_low">Low</string>
+    <string name="gfx_medium">Medium</string>
+    <string name="gfx_high">High</string>
+    <string name="gfx_save_failed">Could not save the setting.</string>
+    <string name="menu_touch_controls">Touch controls…</string>
+    <string name="touch_title">Touch controls</string>
+    <string name="touch_auto">Hide while a controller is used</string>
+    <string name="touch_always">Always show</string>
+    <string name="touch_off">Off (Back opens the menu)</string>
+    <string name="gfx_applies_live">Changes apply when you return to the game.</string>
+    <string name="gfx_mipmaps">Mipmaps (the game\'s own)</string>
 </resources>

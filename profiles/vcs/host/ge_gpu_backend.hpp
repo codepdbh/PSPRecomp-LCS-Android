@@ -561,6 +561,9 @@ void ge_gpu_backend_accumulate_hardware_triangles_resolved(
 // deferral is off; the caller does the work itself, now.
 bool ge_gpu_backend_defer(void (*work)(void *), void *context) noexcept;
 [[nodiscard]] bool ge_gpu_backend_deferral_enabled() noexcept;
+// The image options in the configuration changed (see
+// reload_vcs_image_options): the renderer applies them after the next frame.
+void ge_gpu_backend_request_image_options_reload() noexcept;
 #endif
 
 // Stage 45.4 DX12 fast path for the dominant VCS world vertex format
