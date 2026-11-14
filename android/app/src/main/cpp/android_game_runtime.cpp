@@ -1,5 +1,6 @@
 #include "display_window_android.hpp"
 #include "audio_output.hpp"
+#include "host_language.hpp"
 #include "ge_gpu_backend.hpp"
 #include "psprecomp/common.hpp"
 #include "psprecomp/elf32.hpp"
@@ -10,6 +11,7 @@
 #include "vcs_project2dfx.hpp"
 #include "vcs_profile.hpp"
 #include "vcs_runtime_log.hpp"
+#include "vulkan_driver_android.hpp"
 
 #include <android/log.h>
 #include <android/native_window_jni.h>
@@ -32,11 +34,13 @@ namespace {
 constexpr char kLogTag[] = "VCSAndroid";
 std::mutex g_state_mutex;
 std::mutex g_thread_mutex;
-std::string g_status = "Listo. Esperando los datos del juego.";
+std::string g_status;
 std::thread g_game_thread;
 std::atomic<psprecomp::Runtime *> g_runtime{};
 std::atomic_bool g_stop_requested{};
 std::atomic_bool g_game_started{};
+// Set at the first presented frame, cleared when the game thread ends.
+std::atomic_bool g_game_running{};
 
 void set_status(std::string status) {
     std::lock_guard lock(g_state_mutex);
@@ -108,21 +112,23 @@ void run_game(std::filesystem::path root, std::filesystem::path app_data) {
             root / "PSP_GAME/USRDIR/RUNDATA/PSP/MOVIES/TITLES.PMF"};
 #endif
         if (!std::filesystem::is_regular_file(elf_path)) {
-            set_status(std::string("No encuentro EBOOT_DECRYPTED.ELF en Memoria interna/") + kFolder +
-                       "/PSP_GAME/SYSDIR.");
+            set_status(std::string(vcs::host_text("No encuentro EBOOT_DECRYPTED.ELF en Memoria interna/",
+                                                  "EBOOT_DECRYPTED.ELF not found in Internal storage/")) +
+                       kFolder + "/PSP_GAME/SYSDIR.");
             g_game_started.store(false, std::memory_order_release);
             return;
         }
         for (const auto &path : required) {
             if (!std::filesystem::exists(path)) {
-                set_status(std::string("La carpeta ") + kFolder + " está incompleta: falta " +
+                set_status(vcs::host_text("La carpeta ", "The ") + std::string(kFolder) +
+                           vcs::host_text(" está incompleta: falta ", " folder is incomplete: missing ") +
                            path.filename().string() + ".");
                 g_game_started.store(false, std::memory_order_release);
                 return;
             }
         }
 
-        set_status(std::string("Cargando ") + kTitle + "…");
+        set_status(std::string(vcs::host_text("Cargando ", "Loading ")) + kTitle + "…");
         vcs::initialize_vcs_configuration(app_data);
         const vcs::VcsConfiguration &configuration = vcs::vcs_configuration();
         vcs::runtime_log_initialize(configuration);
@@ -140,7 +146,8 @@ void run_game(std::filesystem::path root, std::filesystem::path app_data) {
             image_end = std::max(image_end, start + segment.memory_size);
         }
         if (image_end == 0u || image_end > 0x0A000000ull)
-            throw psprecomp::Error("La imagen ELF tiene un tamaño de carga no válido.");
+            throw psprecomp::Error(vcs::host_text("La imagen ELF tiene un tamaño de carga no válido.",
+                                                  "The ELF image has an invalid load size."));
         const auto arena_start = static_cast<std::uint32_t>((image_end + 0xFFu) & ~0xFFull);
 
         psprecomp::register_generated_functions(*runtime);
@@ -151,12 +158,14 @@ void run_game(std::filesystem::path root, std::filesystem::path app_data) {
         if (!vcs::initialize_ge_gpu_backend(backend_error))
             throw psprecomp::Error(backend_error);
         if (runtime->function_count() == 0u)
-            throw psprecomp::Error("No se enlazaron funciones AOT del juego.");
+            throw psprecomp::Error(vcs::host_text("No se enlazaron funciones AOT del juego.",
+                                                  "No AOT game functions were linked."));
         if (const auto module = elf.find_module_info(
                 runtime->memory(), psprecomp::kDefaultPspUserLoadBase)) {
             runtime->cpu().set_gpr(28, module->gp);
         } else {
-            throw psprecomp::Error("No se encontró el módulo PSP dentro del ELF.");
+            throw psprecomp::Error(vcs::host_text("No se encontró el módulo PSP dentro del ELF.",
+                                                  "No PSP module found in the ELF."));
         }
         runtime->cpu().set_gpr(31, 0u);
         runtime->cpu().set_gpr(4, 0u);
@@ -167,7 +176,8 @@ void run_game(std::filesystem::path root, std::filesystem::path app_data) {
             elf_path.c_str(), elf.runtime_entry(), relocations.total,
             relocations.invalid, runtime->function_count(),
             psprecomp::sha256_file(elf_path).c_str());
-        set_status("Iniciando el juego… La primera carga puede tardar un poco.");
+        set_status(vcs::host_text("Iniciando el juego… La primera carga puede tardar un poco.",
+                                  "Starting the game… The first load can take a while."));
         vcs::display_window_start();
         vcs::install_display_heartbeat();
         vcs::install_starvation_preemption();
@@ -197,15 +207,19 @@ void run_game(std::filesystem::path root, std::filesystem::path app_data) {
         vcs::shutdown_ge_gpu_backend();
         vcs::audio_output_shutdown();
         vcs::runtime_log_shutdown();
+        g_game_running.store(false, std::memory_order_release);
         set_status(runtime->stop_reason().empty()
-            ? "El juego se detuvo." : "El juego se detuvo: " + runtime->stop_reason());
+            ? std::string(vcs::host_text("El juego se detuvo.", "The game stopped."))
+            : vcs::host_text("El juego se detuvo: ", "The game stopped: ") + runtime->stop_reason());
     } catch (const std::exception &error) {
         g_runtime.store(nullptr, std::memory_order_release);
         vcs::display_window_shutdown();
         vcs::shutdown_ge_gpu_backend();
         vcs::audio_output_shutdown();
         vcs::runtime_log_shutdown();
-        set_status(std::string("No se pudo iniciar el juego: ") + error.what());
+        g_game_running.store(false, std::memory_order_release);
+        set_status(std::string(vcs::host_text("No se pudo iniciar el juego: ", "Could not start the game: ")) +
+                   error.what());
         __android_log_print(ANDROID_LOG_ERROR, kLogTag, "%s", error.what());
     }
     g_game_started.store(false, std::memory_order_release);
@@ -214,6 +228,42 @@ void run_game(std::filesystem::path root, std::filesystem::path app_data) {
 
 void android_game_runtime_set_status(const char *status) {
     set_status(status != nullptr ? status : "");
+}
+
+void android_game_runtime_set_running() {
+    g_game_running.store(true, std::memory_order_release);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_psprecomp_vcs_MainActivity_nativeSetLanguage(JNIEnv *env, jclass, jstring language) {
+    vcs::set_host_language_english(java_string(env, language) != "es");
+    std::lock_guard lock(g_state_mutex);
+    if (g_status.empty())
+        g_status = vcs::host_text("Listo. Esperando los datos del juego.",
+                                  "Ready. Waiting for the game data.");
+}
+
+// Custom GPU driver for the next renderer start; an empty folder means the system driver.
+extern "C" JNIEXPORT void JNICALL
+Java_com_psprecomp_vcs_MainActivity_nativeSetGpuDriver(JNIEnv *env, jclass, jstring driver_dir,
+        jstring library_name, jstring hook_dir) {
+    vcs::set_vulkan_custom_driver(java_string(env, driver_dir), java_string(env, library_name),
+                                  java_string(env, hook_dir));
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_psprecomp_vcs_MainActivity_nativeGpuDriverFailed(JNIEnv *, jclass) {
+    return vcs::vulkan_custom_driver_failed() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_psprecomp_vcs_MainActivity_nativeGpuDeviceSummary(JNIEnv *env, jclass) {
+    return env->NewStringUTF(vcs::vulkan_device_summary().c_str());
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_psprecomp_vcs_MainActivity_nativeGameRunning(JNIEnv *, jclass) {
+    return g_game_running.load(std::memory_order_acquire) ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -278,10 +328,16 @@ Java_com_psprecomp_vcs_MainActivity_nativeStartGame(JNIEnv *env, jclass,
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_psprecomp_vcs_MainActivity_nativeSetPaused(JNIEnv *, jclass, jboolean paused) {
+    vcs::set_game_paused(paused == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_psprecomp_vcs_MainActivity_nativeStopGame(JNIEnv *, jclass) {
     g_stop_requested.store(true, std::memory_order_release);
     if (psprecomp::Runtime *runtime = g_runtime.load(std::memory_order_acquire))
         runtime->request_stop();
+    vcs::set_game_paused(false);  // wakes a paused game thread so it can stop
     std::lock_guard lock(g_thread_mutex);
     if (g_game_thread.joinable()) g_game_thread.join();
 }
@@ -293,7 +349,7 @@ Java_com_psprecomp_vcs_MainActivity_nativeSaveState(JNIEnv *env, jclass, jboolea
                                                     jstring file) {
     std::string message;
     if (g_runtime.load(std::memory_order_acquire) == nullptr)
-        message = "El juego no está en marcha";
+        message = vcs::host_text("El juego no está en marcha", "The game is not running");
     else
         (void)vcs::save_state_request(save == JNI_TRUE, java_string(env, file), message);
     return env->NewStringUTF(message.c_str());

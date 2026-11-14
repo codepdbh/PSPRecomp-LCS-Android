@@ -721,12 +721,12 @@ final class TouchControlsView extends View {
 
         drawToolbarButton(canvas, editShrink, "−", false);
         drawToolbarButton(canvas, editGrow, "+", false);
-        drawToolbarButton(canvas, editReset, "Restablecer", false);
-        drawToolbarButton(canvas, editDone, "Listo", true);
+        drawToolbarButton(canvas, editReset, getContext().getString(R.string.edit_reset), false);
+        drawToolbarButton(canvas, editDone, getContext().getString(R.string.edit_done), true);
 
         text.setColor(0xFFFFFFFF);
         text.setTextSize(getHeight() * 0.035f);
-        canvas.drawText("Arrastra un control para moverlo. − / + cambian el tamaño del seleccionado.",
+        canvas.drawText(getContext().getString(R.string.edit_hint),
             (editShrink.left + editDone.right) / 2f, editShrink.top - getHeight() * 0.04f, text);
     }
 

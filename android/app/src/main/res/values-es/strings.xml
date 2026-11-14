@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="permission_needed">Permite acceso a archivos para leer el juego en Memoria interna/%1$s.</string>
+    <string name="game_not_found">No encuentro el juego en Memoria interna/%1$s/PSP_GAME.</string>
+
+    <string-array name="camera_sensitivity_labels">
+        <item>Baja</item>
+        <item>Media</item>
+        <item>Alta</item>
+        <item>Muy alta</item>
+        <item>Máxima</item>
+    </string-array>
+
+    <string name="settings_title">Ajustes</string>
+    <string-array name="settings_items">
+        <item>Guardado de estado…</item>
+        <item>Resolución interna…</item>
+        <item>Velocidad (FPS)…</item>
+        <item>Sensibilidad de cámara…</item>
+        <item>Driver de GPU…</item>
+        <item>Importar partidas…</item>
+        <item>Editar posición de controles</item>
+        <item>Restablecer controles</item>
+    </string-array>
+
+    <string name="resolution_psp">PSP original — %1$d×272 (gama baja)</string>
+    <string name="resolution_performance">Rendimiento — %1$d×544 (más fluido)</string>
+    <string name="resolution_hd">HD — %1$d×816</string>
+    <string name="resolution_full_hd">Full HD — %1$d×1088</string>
+    <string name="resolution_native">Nativa de la pantalla — %1$d×%2$d</string>
+    <string name="resolution_title">Resolución interna</string>
+    <string name="resolution_save_failed">No se pudo guardar la resolución.</string>
+
+    <string name="fps_title">Velocidad (FPS)</string>
+    <string name="fps_30">30 FPS — original de PSP (recomendado en gama baja)</string>
+    <string name="fps_60">60 FPS — más fluido (requiere un buen celular)</string>
+    <string name="fps_save_failed">No se pudo guardar la velocidad.</string>
+
+    <string name="camera_sensitivity_title">Sensibilidad de cámara</string>
+
+    <string name="save_states_title">Guardado de estado</string>
+    <string name="slot_entry">Ranura %1$d — %2$s</string>
+    <string name="slot_empty_short">vacía</string>
+    <string name="slot_title">Ranura %1$d</string>
+    <string name="slot_load_warning">Cargar vuelve al momento guardado; se pierde lo jugado desde entonces.</string>
+    <string name="slot_empty">Ranura vacía.</string>
+    <string name="slot_overwrite">Sobrescribir</string>
+    <string name="slot_save_here">Guardar aquí</string>
+    <string name="slot_load">Cargar</string>
+    <string name="saving_state">Guardando estado…</string>
+    <string name="loading_state">Cargando estado…</string>
+
+    <string name="restart_title">Reiniciar para aplicar</string>
+    <string name="restart_message">El nuevo ajuste se aplica al reiniciar el juego. Se pierde lo que no hayas guardado.</string>
+    <string name="restart_now">Reiniciar ahora</string>
+    <string name="restart_later">Más tarde</string>
+
+    <string name="close">Cerrar</string>
+    <string name="cancel">Cancelar</string>
+
+    <string name="edit_reset">Restablecer</string>
+    <string name="edit_done">Listo</string>
+    <string name="edit_hint">Arrastra un control para moverlo. − / + cambian el tamaño del seleccionado.</string>
+
+    <string name="gpu_driver_title">Driver de GPU</string>
+    <string name="gpu_driver_running">En uso: %1$s</string>
+    <string name="gpu_driver_system">Driver del sistema (predeterminado)</string>
+    <string name="gpu_driver_install">Instalar…</string>
+    <string name="gpu_driver_remove">Quitar…</string>
+    <string name="gpu_driver_remove_title">Quitar un driver</string>
+    <string name="gpu_driver_installing">Instalando driver…</string>
+    <string name="gpu_driver_installed">Instalado: %1$s</string>
+    <string name="gpu_driver_install_failed">No se pudo instalar el driver: %1$s</string>
+    <string name="gpu_driver_removed">Quitado: %1$s</string>
+    <string name="gpu_driver_fallback">El driver de GPU personalizado no cargó; se usa el del sistema.</string>
+    <string name="gpu_driver_crashed">%1$s se cerró. Se usa el driver del sistema.</string>
+    <string name="import_saves_title">Importar partidas</string>
+    <string name="import_saves_message">Elige una carpeta con partidas de %1$s de una PSP o de PPSSPP: una carpeta de partida como %1$sS0, la carpeta SAVEDATA o la carpeta PSP que la contiene. Las partidas cifradas se descifran al importarlas. Si aquí ya hay una partida con el mismo nombre, se guarda una copia de seguridad.\n\nAndroid no deja a las apps abrir la carpeta de PPSSPP dentro de Android/data: copia antes su carpeta PSP/SAVEDATA a otro sitio, o apunta la memory stick de PPSSPP a una carpeta normal.</string>
+    <string name="import_saves_choose">Elegir carpeta</string>
+    <string name="import_saves_working">Importando partidas…</string>
+    <string name="import_saves_done">Importadas: %1$s</string>
+    <string name="import_saves_none">No hay partidas de %1$s en esa carpeta.</string>
+    <string name="import_saves_failed">Sin importar: %1$s</string>
+</resources>

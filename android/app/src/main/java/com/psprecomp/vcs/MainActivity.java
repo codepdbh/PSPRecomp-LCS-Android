@@ -24,6 +24,7 @@ import android.view.SurfaceView;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -41,6 +42,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     static { System.loadLibrary("vcs_android"); }
     private static native String nativeStatus();
     private static native void nativeSetSurface(Surface surface);
+    private static native void nativeSetPaused(boolean paused);
     private static native void nativeSetDisplaySize(int width, int height);
     private static native void nativeSetInput(int buttons, int analogX, int analogY,
                                               boolean accelerate, boolean brake);
@@ -49,11 +51,23 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private static native String nativeSaveState(boolean save, String file);
     private static native void nativeAddCameraMotion(float dx, float dy);
     private static native void nativeSetCameraStick(int x, int y);
+    private static native void nativeSetLanguage(String language);
+    private static native boolean nativeGameRunning();
+    private static native void nativeSetGpuDriver(String driverDir, String libraryName, String hookDir);
+    private static native boolean nativeGpuDriverFailed();
+    private static native String nativeGpuDeviceSummary();
+
+    private static final int REQUEST_GPU_DRIVER = 1;
+    private static final int REQUEST_IMPORT_SAVES = 2;
+    private GpuDrivers gpuDrivers;
+    private boolean gpuFallbackShown;
+    // When the game first presented a frame, for clearing the driver crash guard.
+    private long runningSince;
+    private static final long GPU_DRIVER_TRUST_MS = 10_000;
 
     // Touch camera: screen pixels to the mouse counts the camera curve expects,
     // scaled by density so a drag of the same length turns the same on any panel.
     private static final float TOUCH_CAMERA_COUNTS_PER_DP = 4.0f;
-    private static final String[] CAMERA_SENSITIVITY_LABELS = {"Baja", "Media", "Alta", "Muy alta", "Máxima"};
     // Drag distance multipliers; the sticks' full-speed point moves inwards
     // with the same setting (see stickCameraValue).
     private static final float[] CAMERA_SENSITIVITY_SCALES = {0.5f, 1f, 1.6f, 2.5f, 4f};
@@ -90,7 +104,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if (statusView != null) {
                 String status = nativeStatus();
                 statusView.setText(status);
-                boolean running = status.startsWith("Juego en marcha.");
+                boolean running = nativeGameRunning();
+                if (running && runningSince == 0) runningSince = SystemClock.uptimeMillis();
+                if (running && SystemClock.uptimeMillis() - runningSince > GPU_DRIVER_TRUST_MS)
+                    clearGpuDriverGuard();
+                if (running && !gpuFallbackShown && nativeGpuDriverFailed()) {
+                    gpuFallbackShown = true;
+                    Toast.makeText(MainActivity.this, R.string.gpu_driver_fallback, Toast.LENGTH_LONG).show();
+                }
                 statusView.setVisibility(running && SystemClock.uptimeMillis() - gameStartAt > 6000
                     ? View.GONE : View.VISIBLE);
             }
@@ -100,6 +121,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        // Native messages follow the app's resources: Spanish on a Spanish
+        // system, English everywhere else (res/values is the English default).
+        nativeSetLanguage(getResources().getConfiguration().getLocales().get(0).getLanguage());
+        gpuDrivers = new GpuDrivers(this);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             // Draw under the camera cutout too; the controls steer clear of it themselves.
@@ -201,6 +226,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     @Override protected void onResume() {
         super.onResume();
+        nativeSetPaused(false);
         maybeStartGame();
     }
 
@@ -220,6 +246,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         pushCamera();
         keyW = keyA = keyS = keyD = keyWalk = false;
         if (controls != null) controls.releaseAll();
+        // Locked screen or another app in front: the game stops at its next
+        // frame instead of playing on unseen (and draining the battery).
+        nativeSetPaused(true);
         super.onPause();
     }
 
@@ -228,7 +257,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
             if (!permissionPrompted) {
                 permissionPrompted = true;
-                statusView.setText("Permite acceso a archivos para leer el juego en Memoria interna/" + BuildConfig.GAME_FOLDER + ".");
+                statusView.setText(getString(R.string.permission_needed, BuildConfig.GAME_FOLDER));
                 try {
                     startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
                         Uri.parse("package:" + getPackageName())));
@@ -242,12 +271,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         File gameRoot = new File(Environment.getExternalStorageDirectory(), BuildConfig.GAME_FOLDER);
         File elf = new File(gameRoot, "PSP_GAME/SYSDIR/EBOOT_DECRYPTED.ELF");
         if (!elf.isFile()) {
-            statusView.setText("No encuentro el juego en Memoria interna/" + BuildConfig.GAME_FOLDER + "/PSP_GAME.");
+            statusView.setText(getString(R.string.game_not_found, BuildConfig.GAME_FOLDER));
             return;
         }
         startRequested = true;
         gameStartAt = SystemClock.uptimeMillis();
         applyLowEndDefaultsOnce(); // before the native side reads the INI
+        applyGpuDriver();          // before the renderer starts
         nativeStartGame(gameRoot.getAbsolutePath(), getFilesDir().getAbsolutePath());
     }
 
@@ -496,35 +526,36 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private List<ResolutionChoice> resolutionChoices() {
         List<ResolutionChoice> choices = new ArrayList<>();
         // The PSP's own 272 lines, widened to the panel: for low-end phones.
-        choices.add(new ResolutionChoice(String.format(Locale.ROOT,
-            "PSP original — %d×272 (gama baja)", widescreenWidth(272)), "Scale", 1));
+        choices.add(new ResolutionChoice(
+            getString(R.string.resolution_psp, widescreenWidth(272)), "Scale", 1));
         // Below HD: twice the PSP's own height, for the smoothest frame rate.
-        choices.add(new ResolutionChoice(String.format(Locale.ROOT,
-            "Rendimiento — %d×544 (más fluido)", widescreenWidth(544)), "Scale", 2));
-        choices.add(new ResolutionChoice(String.format(Locale.ROOT, "HD — %d×816", widescreenWidth(816)),
+        choices.add(new ResolutionChoice(
+            getString(R.string.resolution_performance, widescreenWidth(544)), "Scale", 2));
+        choices.add(new ResolutionChoice(getString(R.string.resolution_hd, widescreenWidth(816)),
             "Scale", 3));
-        choices.add(new ResolutionChoice(String.format(Locale.ROOT, "Full HD — %d×1088", widescreenWidth(1088)),
+        choices.add(new ResolutionChoice(getString(R.string.resolution_full_hd, widescreenWidth(1088)),
             "Scale", 4));
-        choices.add(new ResolutionChoice(String.format(Locale.ROOT,
-            "Nativa de la pantalla — %d×%d", panelWidth, panelHeight), "Desktop", 0));
+        choices.add(new ResolutionChoice(
+            getString(R.string.resolution_native, panelWidth, panelHeight), "Desktop", 0));
         return choices;
     }
 
     private void showSettingsDialog() {
         controls.releaseAll();
-        String[] items = {"Guardado de estado…", "Resolución interna…", "Velocidad (FPS)…",
-                          "Sensibilidad de cámara…", "Editar posición de controles", "Restablecer controles"};
+        String[] items = getResources().getStringArray(R.array.settings_items);
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Ajustes")
+            .setTitle(R.string.settings_title)
             .setItems(items, (dialog, which) -> {
                 if (which == 0) showSaveStateDialog();
                 else if (which == 1) showResolutionDialog();
                 else if (which == 2) showFrameRateDialog();
                 else if (which == 3) showCameraSensitivityDialog();
-                else if (which == 4) controls.setEditMode(true);
+                else if (which == 4) showGpuDriverDialog();
+                else if (which == 5) showImportSavesDialog();
+                else if (which == 6) controls.setEditMode(true);
                 else controls.resetLayout();
             })
-            .setNegativeButton("Cerrar", null)
+            .setNegativeButton(R.string.close, null)
             .setOnDismissListener(d -> hideSystemBars())
             .show();
     }
@@ -535,23 +566,22 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
      */
     private void showFrameRateDialog() {
         controls.releaseAll();
-        String[] labels = {"30 FPS — original de PSP (recomendado en gama baja)",
-                           "60 FPS — más fluido (requiere un buen celular)"};
+        String[] labels = {getString(R.string.fps_30), getString(R.string.fps_60)};
         int current = readConfigInt("Timing", "framerate", 60) <= 30 ? 0 : 1;
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Velocidad (FPS)")
+            .setTitle(R.string.fps_title)
             .setSingleChoiceItems(labels, current, (dialog, which) -> {
                 dialog.dismiss();
                 if (which == current) return;
                 if (!writeConfigKeys("Timing", new String[]{"FrameRate"},
                         new String[]{which == 0 ? "30" : "60"}, "fps", "targetfps")) {
                     statusView.setVisibility(View.VISIBLE);
-                    statusView.setText("No se pudo guardar la velocidad.");
+                    statusView.setText(R.string.fps_save_failed);
                     return;
                 }
                 confirmRestart();
             })
-            .setNegativeButton("Cancelar", null)
+            .setNegativeButton(R.string.cancel, null)
             .setOnDismissListener(d -> hideSystemBars())
             .show();
     }
@@ -594,16 +624,221 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void showCameraSensitivityDialog() {
         controls.releaseAll();
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Sensibilidad de cámara")
-            .setSingleChoiceItems(CAMERA_SENSITIVITY_LABELS, cameraSensitivity, (dialog, which) -> {
+            .setTitle(R.string.camera_sensitivity_title)
+            .setSingleChoiceItems(getResources().getStringArray(R.array.camera_sensitivity_labels), cameraSensitivity, (dialog, which) -> {
                 cameraSensitivity = which;
                 getSharedPreferences("controls", Context.MODE_PRIVATE).edit()
                     .putInt("camera_sensitivity", which).apply();
                 dialog.dismiss();
             })
-            .setNegativeButton("Cancelar", null)
+            .setNegativeButton(R.string.cancel, null)
             .setOnDismissListener(d -> hideSystemBars())
             .show();
+    }
+
+    // --- GPU driver ------------------------------------------------------------------------
+
+    /**
+     * Marks a start on a custom driver until the game has run on it for a few
+     * seconds. A driver that crashes the app while starting would otherwise
+     * crash it on every launch, before the settings button can be reached.
+     */
+    private File gpuDriverGuard() {
+        return new File(getFilesDir(), "gpu_driver_starting");
+    }
+
+    private void clearGpuDriverGuard() {
+        File guard = gpuDriverGuard();
+        if (guard.exists()) //noinspection ResultOfMethodCallIgnored
+            guard.delete();
+    }
+
+    /** Hands the chosen driver package to the renderer; the system driver when none is chosen. */
+    private void applyGpuDriver() {
+        GpuDrivers.Driver driver = gpuDrivers.selected();
+        File guard = gpuDriverGuard();
+        if (guard.exists()) {
+            // The last start on a custom driver never got going: that driver
+            // crashed it. Back to the system driver, and say why.
+            clearGpuDriverGuard();
+            if (driver != null) {
+                gpuDrivers.select(null);
+                Toast.makeText(this, getString(R.string.gpu_driver_crashed, driver.name),
+                    Toast.LENGTH_LONG).show();
+                driver = null;
+            }
+        }
+        if (driver != null) {
+            try {
+                Files.write(guard.toPath(), driver.folder.getName().getBytes(StandardCharsets.UTF_8));
+            } catch (IOException ignored) {
+            }
+        }
+        String hookDir = getApplicationInfo().nativeLibraryDir + "/";
+        if (driver == null) nativeSetGpuDriver("", "", hookDir);
+        else nativeSetGpuDriver(driver.folder.getAbsolutePath() + "/", driver.libraryName, hookDir);
+    }
+
+    /** System driver or an installed package (Turnip and the like). Applies at the next start. */
+    private void showGpuDriverDialog() {
+        controls.releaseAll();
+        List<GpuDrivers.Driver> drivers = gpuDrivers.installed();
+        GpuDrivers.Driver selected = gpuDrivers.selected();
+        String[] labels = new String[drivers.size() + 1];
+        labels[0] = getString(R.string.gpu_driver_system);
+        int chosen = 0;
+        for (int i = 0; i < drivers.size(); ++i) {
+            labels[i + 1] = drivers.get(i).label();
+            if (selected != null && selected.folder.equals(drivers.get(i).folder)) chosen = i + 1;
+        }
+        final int current = chosen;
+        AlertDialog.Builder builder = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert);
+        builder.setCustomTitle(gpuDriverTitle(builder.getContext()))
+            .setSingleChoiceItems(labels, current, (dialog, which) -> {
+                dialog.dismiss();
+                if (which == current) return;
+                gpuDrivers.select(which == 0 ? null : drivers.get(which - 1));
+                confirmRestart();
+            })
+            .setPositiveButton(R.string.gpu_driver_install, (d, w) -> pickGpuDriverPackage())
+            .setNegativeButton(R.string.cancel, null)
+            .setOnDismissListener(d -> hideSystemBars());
+        if (!drivers.isEmpty())
+            builder.setNeutralButton(R.string.gpu_driver_remove, (d, w) -> showRemoveGpuDriverDialog(drivers));
+        builder.show();
+    }
+
+    /** "GPU driver", with the GPU and Vulkan version the renderer runs on now. */
+    private View gpuDriverTitle(Context context) {
+        float dp = getResources().getDisplayMetrics().density;
+        LinearLayout title = new LinearLayout(context);
+        title.setOrientation(LinearLayout.VERTICAL);
+        title.setPadding(Math.round(24 * dp), Math.round(20 * dp), Math.round(24 * dp), Math.round(4 * dp));
+        TextView heading = new TextView(context);
+        heading.setTextAppearance(android.R.style.TextAppearance_DeviceDefault_DialogWindowTitle);
+        heading.setText(R.string.gpu_driver_title);
+        title.addView(heading);
+        String summary = nativeGpuDeviceSummary();
+        if (!summary.isEmpty()) {
+            TextView running = new TextView(context);
+            running.setTextAppearance(android.R.style.TextAppearance_DeviceDefault_Small);
+            running.setText(getString(R.string.gpu_driver_running, summary));
+            title.addView(running);
+        }
+        return title;
+    }
+
+    private void showRemoveGpuDriverDialog(List<GpuDrivers.Driver> drivers) {
+        String[] labels = new String[drivers.size()];
+        for (int i = 0; i < labels.length; ++i) labels[i] = drivers.get(i).label();
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(R.string.gpu_driver_remove_title)
+            .setItems(labels, (dialog, which) -> {
+                GpuDrivers.Driver driver = drivers.get(which);
+                GpuDrivers.Driver selected = gpuDrivers.selected();
+                boolean wasSelected = selected != null && selected.folder.equals(driver.folder);
+                gpuDrivers.remove(driver);
+                Toast.makeText(this, getString(R.string.gpu_driver_removed, driver.label()),
+                    Toast.LENGTH_SHORT).show();
+                if (wasSelected) confirmRestart();
+            })
+            .setNegativeButton(R.string.cancel, null)
+            .setOnDismissListener(d -> hideSystemBars())
+            .show();
+    }
+
+    private void pickGpuDriverPackage() {
+        Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("*/*")
+            .putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                "application/zip", "application/x-zip-compressed", "application/octet-stream"});
+        try {
+            startActivityForResult(pick, REQUEST_GPU_DRIVER);
+        } catch (android.content.ActivityNotFoundException e) {
+            Toast.makeText(this, getString(R.string.gpu_driver_install_failed, e.getMessage()),
+                Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** The game's own saves from a PSP or PPSSPP (see SaveImporter). */
+    private void showImportSavesDialog() {
+        controls.releaseAll();
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(R.string.import_saves_title)
+            .setMessage(getString(R.string.import_saves_message, BuildConfig.GAME_ID))
+            .setPositiveButton(R.string.import_saves_choose, (d, w) -> {
+                try {
+                    startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE),
+                        REQUEST_IMPORT_SAVES);
+                } catch (android.content.ActivityNotFoundException e) {
+                    Toast.makeText(this, getString(R.string.import_saves_failed, e.getMessage()),
+                        Toast.LENGTH_LONG).show();
+                }
+            })
+            .setNegativeButton(R.string.cancel, null)
+            .setOnDismissListener(d -> hideSystemBars())
+            .show();
+    }
+
+    private void importSaves(Uri tree) {
+        Toast.makeText(this, R.string.import_saves_working, Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            String message;
+            try {
+                SaveImporter.Result result =
+                    new SaveImporter(this, BuildConfig.GAME_ID, BuildConfig.SAVE_KEY).importTree(tree);
+                StringBuilder text = new StringBuilder();
+                if (!result.imported.isEmpty())
+                    text.append(getString(R.string.import_saves_done, String.join(", ", result.imported)));
+                if (!result.failed.isEmpty()) {
+                    if (text.length() > 0) text.append('\n');
+                    text.append(getString(R.string.import_saves_failed, String.join("; ", result.failed)));
+                }
+                if (text.length() == 0) text.append(getString(R.string.import_saves_none, BuildConfig.GAME_ID));
+                message = text.toString();
+            } catch (IOException | RuntimeException e) {
+                message = getString(R.string.import_saves_failed,
+                    e.getMessage() != null ? e.getMessage() : e.toString());
+            }
+            final String shown = message;
+            runOnUiThread(() -> Toast.makeText(this, shown, Toast.LENGTH_LONG).show());
+        }, "VCSSaveImport").start();
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_IMPORT_SAVES) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) importSaves(data.getData());
+            return;
+        }
+        if (requestCode != REQUEST_GPU_DRIVER || resultCode != RESULT_OK || data == null || data.getData() == null)
+            return;
+        Uri uri = data.getData();
+        Toast.makeText(this, R.string.gpu_driver_installing, Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            GpuDrivers.Driver installed = null;
+            String failure = null;
+            try {
+                installed = gpuDrivers.install(uri);
+            } catch (IOException | RuntimeException e) {
+                failure = e.getMessage() != null ? e.getMessage() : e.toString();
+            }
+            final GpuDrivers.Driver driver = installed;
+            final String error = failure;
+            runOnUiThread(() -> {
+                if (driver == null) {
+                    Toast.makeText(this, getString(R.string.gpu_driver_install_failed, error),
+                        Toast.LENGTH_LONG).show();
+                    return;
+                }
+                // Installing a driver is asking to use it.
+                gpuDrivers.select(driver);
+                Toast.makeText(this, getString(R.string.gpu_driver_installed, driver.label()),
+                    Toast.LENGTH_SHORT).show();
+                confirmRestart();
+            });
+        }, "VCSGpuDriverInstall").start();
     }
 
     private File stateFile(int slot) {
@@ -618,13 +853,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         String[] items = new String[STATE_SLOTS];
         for (int i = 0; i < STATE_SLOTS; ++i) {
             File file = stateFile(i + 1);
-            items[i] = "Ranura " + (i + 1) + " — "
-                + (file.isFile() ? format.format(new Date(file.lastModified())) : "vacía");
+            items[i] = getString(R.string.slot_entry, i + 1, file.isFile()
+                ? format.format(new Date(file.lastModified())) : getString(R.string.slot_empty_short));
         }
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Guardado de estado")
+            .setTitle(R.string.save_states_title)
             .setItems(items, (dialog, which) -> showStateSlotDialog(which + 1))
-            .setNegativeButton("Cerrar", null)
+            .setNegativeButton(R.string.close, null)
             .setOnDismissListener(d -> hideSystemBars())
             .show();
     }
@@ -632,21 +867,20 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void showStateSlotDialog(int slot) {
         File file = stateFile(slot);
         AlertDialog.Builder builder = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Ranura " + slot)
+            .setTitle(getString(R.string.slot_title, slot))
             .setMessage(file.isFile()
-                ? "Cargar vuelve al momento guardado; se pierde lo jugado desde entonces."
-                : "Ranura vacía.")
-            .setPositiveButton(file.isFile() ? "Sobrescribir" : "Guardar aquí",
+                ? R.string.slot_load_warning : R.string.slot_empty)
+            .setPositiveButton(file.isFile() ? R.string.slot_overwrite : R.string.slot_save_here,
                 (d, w) -> runStateOperation(true, file))
-            .setNegativeButton("Cancelar", null)
+            .setNegativeButton(R.string.cancel, null)
             .setOnDismissListener(d -> hideSystemBars());
-        if (file.isFile()) builder.setNeutralButton("Cargar", (d, w) -> runStateOperation(false, file));
+        if (file.isFile()) builder.setNeutralButton(R.string.slot_load, (d, w) -> runStateOperation(false, file));
         builder.show();
     }
 
     private void runStateOperation(boolean save, File file) {
         stateBusy = true;
-        Toast.makeText(this, save ? "Guardando estado…" : "Cargando estado…", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, save ? R.string.saving_state : R.string.loading_state, Toast.LENGTH_SHORT).show();
         // The native side waits for the game's next frame, so not on the UI thread.
         new Thread(() -> {
             String message = nativeSaveState(save, file.getAbsolutePath());
@@ -664,34 +898,34 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         for (int i = 0; i < labels.length; ++i) labels[i] = choices.get(i).label;
         int current = currentResolutionIndex(choices);
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Resolución interna")
+            .setTitle(R.string.resolution_title)
             .setSingleChoiceItems(labels, current, (dialog, which) -> {
                 dialog.dismiss();
                 if (which == current) return;
                 if (!writeResolution(choices.get(which))) {
                     statusView.setVisibility(View.VISIBLE);
-                    statusView.setText("No se pudo guardar la resolución.");
+                    statusView.setText(R.string.resolution_save_failed);
                     return;
                 }
                 confirmRestart();
             })
-            .setNegativeButton("Cancelar", null)
+            .setNegativeButton(R.string.cancel, null)
             .setOnDismissListener(d -> hideSystemBars())
             .show();
     }
 
     private void confirmRestart() {
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Reiniciar para aplicar")
-            .setMessage("La nueva resolución se aplica al reiniciar el juego. "
-                + "Se pierde lo que no hayas guardado.")
-            .setPositiveButton("Reiniciar ahora", (d, w) -> restartApp())
-            .setNegativeButton("Más tarde", null)
+            .setTitle(R.string.restart_title)
+            .setMessage(R.string.restart_message)
+            .setPositiveButton(R.string.restart_now, (d, w) -> restartApp())
+            .setNegativeButton(R.string.restart_later, null)
             .setOnDismissListener(d -> hideSystemBars())
             .show();
     }
 
     private void restartApp() {
+        clearGpuDriverGuard(); // a restart asked for, not a crash
         Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
         if (launch == null) return;
         Intent restart = Intent.makeRestartActivityTask(launch.getComponent());
@@ -839,6 +1073,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     @Override protected void onDestroy() {
         handler.removeCallbacks(statusPoll);
         nativeStopGame();
+        clearGpuDriverGuard(); // closed normally, not a crash
         super.onDestroy();
     }
 

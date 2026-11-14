@@ -1,4 +1,5 @@
 #include "display_window_android.hpp"
+#include "host_language.hpp"
 #include "vcs_config.hpp"
 
 #include <android/native_window.h>
@@ -15,11 +16,13 @@
 #include <vector>
 
 void android_game_runtime_set_status(const char *status);
+void android_game_runtime_set_running();
 
 namespace vcs {
 namespace {
 std::mutex g_mutex;
 ANativeWindow *g_window{};
+std::uint64_t g_window_generation{1u};
 HostInputState g_input{};
 float g_camera_dx{};
 float g_camera_dy{};
@@ -66,16 +69,46 @@ void present_rgba_locked(const std::byte *pixels, std::uint32_t width,
                     source + static_cast<std::size_t>(y) * width * 4u, row_bytes);
     }
     ANativeWindow_unlockAndPost(g_window);
-    if (!g_first_frame.exchange(true, std::memory_order_relaxed))
-        ::android_game_runtime_set_status("Juego en marcha. Usa el control táctil.");
+    display_window_note_frame_presented();
+}
+
+// A CPU frame goes through the Vulkan swapchain when one owns the window (a
+// window cannot be locked by the CPU while Vulkan is connected to it), else
+// through ANativeWindow_lock. Never called with g_mutex held: the presenter
+// asks display_window_surface_changed() for the window.
+void present_rgba(const std::byte *pixels, std::uint32_t width, std::uint32_t height) {
+    if (ge_gpu_backend_present_rgba(pixels, width, height)) {
+        display_window_note_frame_presented();
+        return;
+    }
+    std::lock_guard lock(g_mutex);
+    present_rgba_locked(pixels, width, height);
 }
 } // namespace
+
+void display_window_note_frame_presented() noexcept {
+    if (!g_first_frame.exchange(true, std::memory_order_relaxed)) {
+        ::android_game_runtime_set_status(host_text("Juego en marcha. Usa el control táctil.",
+                                                    "Game running. Use the touch controls."));
+        ::android_game_runtime_set_running();
+    }
+}
+
+bool display_window_surface_changed(std::uint64_t &generation, ANativeWindow *&window) noexcept {
+    std::lock_guard lock(g_mutex);
+    if (generation == g_window_generation) return false;
+    generation = g_window_generation;
+    window = g_window;
+    if (window != nullptr) ANativeWindow_acquire(window);
+    return true;
+}
 
 void display_window_set_surface(ANativeWindow *window) noexcept {
     std::lock_guard lock(g_mutex);
     if (window != nullptr) ANativeWindow_acquire(window);
     if (g_window != nullptr) ANativeWindow_release(g_window);
     g_window = window;
+    ++g_window_generation;
     g_buffer_width = 0u;
     g_buffer_height = 0u;
 }
@@ -111,8 +144,7 @@ void display_window_present(const psprecomp::GuestMemory &memory,
                             const FramebufferDescription &description) {
     try {
         const std::vector<std::byte> rgba = decode_framebuffer_rgba(memory, description);
-        std::lock_guard lock(g_mutex);
-        present_rgba_locked(rgba.data(), description.width, description.height);
+        present_rgba(rgba.data(), description.width, description.height);
     } catch (const std::exception &error) {
         __android_log_print(ANDROID_LOG_WARN, "VCSAndroid", "frame presentation: %s", error.what());
     }
@@ -122,10 +154,7 @@ void display_window_present_rgba(std::span<const std::byte> rgba,
                                  std::uint32_t width, std::uint32_t height) {
     if (rgba.size() < static_cast<std::size_t>(width) * height * 4u) return;
     const auto start = std::chrono::steady_clock::now();
-    {
-        std::lock_guard lock(g_mutex);
-        present_rgba_locked(rgba.data(), width, height);
-    }
+    present_rgba(rgba.data(), width, height);
     // Time spent handing the frame to the window, logged every 120 presents.
     static std::uint64_t total_ns = 0u, count = 0u;
     total_ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(

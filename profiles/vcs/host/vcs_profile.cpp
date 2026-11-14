@@ -1,5 +1,6 @@
 #include "vcs_profile.hpp"
 #include "guest_title.hpp"
+#include "host_language.hpp"
 #include "vcs_native_fast_paths.hpp"
 #include "audio_output.hpp"
 #include "display_window.hpp"
@@ -5996,6 +5997,29 @@ struct SaveStateMailbox {
 };
 SaveStateMailbox save_state_mailbox;
 
+// Pause while the app is in the background. Held at the same vblank point as
+// save states, so every guest thread is parked; on resume the frame limiter and
+// the audio device start over, as after loading a state, instead of racing to
+// catch up with the time spent paused.
+struct PauseGate {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::atomic_bool paused{};
+};
+PauseGate pause_gate;
+
+void service_pause_request(psprecomp::Runtime &rt) {
+    if (!pause_gate.paused.load(std::memory_order_acquire)) return;
+    audio_output_shutdown();
+    {
+        std::unique_lock lock(pause_gate.mutex);
+        pause_gate.changed.wait(lock, [&] {
+            return !pause_gate.paused.load(std::memory_order_relaxed) || rt.stopped();
+        });
+    }
+    frame_limiter_resync.store(true, std::memory_order_relaxed);
+}
+
 // Called by the vblank HLE after its thread switch: the one safe point.
 void service_save_state_request(psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
     if (!save_state_mailbox.pending.load(std::memory_order_acquire)) return;
@@ -6017,9 +6041,12 @@ void service_save_state_request(psprecomp::Runtime &rt, psprecomp::AllegrexConte
         if (save) save_machine_state(rt, ctx, file);
         else load_machine_state(rt, ctx, file);
         ok = true;
-        message = save ? "Estado guardado" : "Estado cargado";
+        message = save ? host_text("Estado guardado", "State saved")
+                       : host_text("Estado cargado", "State loaded");
     } catch (const std::exception &error) {
-        message = std::string(save ? "No se pudo guardar: " : "No se pudo cargar: ") + error.what();
+        message = std::string(save ? host_text("No se pudo guardar: ", "Could not save: ")
+                                   : host_text("No se pudo cargar: ", "Could not load: ")) +
+                  error.what();
     }
     state_log(!ok, message + " " + file.string() + " (" + std::to_string(
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -6036,10 +6063,18 @@ void service_save_state_request(psprecomp::Runtime &rt, psprecomp::AllegrexConte
 }
 } // namespace
 
+void set_game_paused(bool paused) {
+    {
+        std::lock_guard lock(pause_gate.mutex);
+        pause_gate.paused.store(paused, std::memory_order_release);
+    }
+    pause_gate.changed.notify_all();
+}
+
 bool save_state_request(bool save, const std::filesystem::path &file, std::string &message) {
     std::unique_lock lock(save_state_mailbox.mutex);
     if (save_state_mailbox.pending.load(std::memory_order_relaxed)) {
-        message = "Ya hay una operación de estado en curso";
+        message = host_text("Ya hay una operación de estado en curso", "A state operation is already in progress");
         return false;
     }
     const std::uint64_t serial = ++save_state_mailbox.serial;
@@ -6054,7 +6089,7 @@ bool save_state_request(bool save, const std::filesystem::path &file, std::strin
     if (!save_state_mailbox.done.wait_for(lock, std::chrono::seconds(4), finished)) {
         if (!save_state_mailbox.taken) {
             save_state_mailbox.pending.store(false, std::memory_order_release);
-            message = "El juego no está en marcha";
+            message = host_text("El juego no está en marcha", "The game is not running");
             return false;
         }
         save_state_mailbox.done.wait(lock, finished);
@@ -6560,6 +6595,11 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             std::uint32_t stack_top = 0u;
             if (!allocate_thread_stack(stack_size, stack_bottom, stack_top) ||
                 !rt.memory().contains(stack_bottom, stack_size)) {
+#if defined(__ANDROID__)
+                __android_log_print(ANDROID_LOG_WARN, "VCSBoot",
+                    "thread create failed: no stack space for %s (0x%x bytes, %zu threads)",
+                    name.c_str(), stack_size, thread_table.threads.size());
+#endif
                 ctx.set_gpr(2, 0x80020190u);
                 return;
             }
@@ -6684,9 +6724,23 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             }
         });
 
+    // sceKernelExitDeleteThread: exit, then delete. Unlike a plain exit, the
+    // thread does not stay dormant waiting for sceKernelDeleteThread, so its
+    // stack goes back to the pool. LCS's sound loader runs one short thread
+    // per load and ends it this way; keeping those stacks exhausted the stack
+    // space after a few dozen loads, the next loader could not be created
+    // (NO_MEMORY), and the first mission waited forever for its dialogue.
     runtime.register_hle("ThreadManForUser", 0x809CE29Bu,
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
+            const std::int32_t uid = thread_table.current_uid;
             complete_current_thread(rt, ctx);
+            const auto found = thread_table.threads.find(uid);
+            if (found == thread_table.threads.end() || uid == thread_table.current_uid ||
+                found->second.state != ThreadState::Completed)
+                return;
+            remove_thread_from_wait_queues(uid);
+            release_thread_stack(found->second);
+            thread_table.threads.erase(found);
         });
 
     runtime.register_hle("ThreadManForUser", 0x383F7BCCu,
@@ -8304,7 +8358,16 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             holding_gpu_frame = false;
         }
         bool presented_gpu_frame = false;
-        if (ge_gpu_backend_presents_directly()) {
+#if defined(__ANDROID__)
+        // The Vulkan swapchain shows GPU frames as they finish; while it holds
+        // none (menus, loading screens) the software frame below goes through
+        // the same swapchain (display_window_android), so it must still run.
+        const bool gpu_presented_directly = ge_gpu_backend_presents_directly() &&
+            (gpu_frame_ready || holding_gpu_frame);
+#else
+        const bool gpu_presented_directly = ge_gpu_backend_presents_directly();
+#endif
+        if (gpu_presented_directly) {
             // The backend blitted straight into the swapchain. Dropped vblanks
             // simply leave the previous image on screen, which is the hold
             // behaviour for free, and mixing a GDI blit into the same window
@@ -8331,7 +8394,7 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             ++software_presents;
             if (gpu_has_presented) ++software_presents_after_gpu;
             display_window_present(rt.memory(), displayed);
-        } else if (ge_gpu_backend_presents_directly()) {
+        } else if (gpu_presented_directly) {
             gpu_has_presented = true;
             ++swapchain_presents;
         }
@@ -8393,6 +8456,7 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
                                                       psprecomp::AllegrexContext &ctx) {
         wait_vblank(rt, ctx);
         if (!rt.stopped()) service_save_state_request(rt, ctx);
+        if (!rt.stopped()) service_pause_request(rt);
     };
     runtime.register_hle("sceDisplay", 0x36CDFADEu, wait_vblank_with_save_states);
     runtime.register_hle("sceDisplay", 0x8EB9EC49u, wait_vblank_with_save_states);

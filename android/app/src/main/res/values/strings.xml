@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- English: the default for every system language without its own values-xx folder. -->
+<resources>
+    <string name="permission_needed">Allow file access so the game can be read from Internal storage/%1$s.</string>
+    <string name="game_not_found">Game not found in Internal storage/%1$s/PSP_GAME.</string>
+
+    <string-array name="camera_sensitivity_labels">
+        <item>Low</item>
+        <item>Medium</item>
+        <item>High</item>
+        <item>Very high</item>
+        <item>Maximum</item>
+    </string-array>
+
+    <string name="settings_title">Settings</string>
+    <string-array name="settings_items">
+        <item>Save states…</item>
+        <item>Internal resolution…</item>
+        <item>Speed (FPS)…</item>
+        <item>Camera sensitivity…</item>
+        <item>GPU driver…</item>
+        <item>Import saves…</item>
+        <item>Edit control layout</item>
+        <item>Reset controls</item>
+    </string-array>
+
+    <string name="resolution_psp">Original PSP — %1$d×272 (low end)</string>
+    <string name="resolution_performance">Performance — %1$d×544 (smoother)</string>
+    <string name="resolution_hd">HD — %1$d×816</string>
+    <string name="resolution_full_hd">Full HD — %1$d×1088</string>
+    <string name="resolution_native">Native display — %1$d×%2$d</string>
+    <string name="resolution_title">Internal resolution</string>
+    <string name="resolution_save_failed">Could not save the resolution.</string>
+
+    <string name="fps_title">Speed (FPS)</string>
+    <string name="fps_30">30 FPS — original PSP speed (recommended on low-end phones)</string>
+    <string name="fps_60">60 FPS — smoother (needs a fast phone)</string>
+    <string name="fps_save_failed">Could not save the speed.</string>
+
+    <string name="camera_sensitivity_title">Camera sensitivity</string>
+
+    <string name="save_states_title">Save states</string>
+    <string name="slot_entry">Slot %1$d — %2$s</string>
+    <string name="slot_empty_short">empty</string>
+    <string name="slot_title">Slot %1$d</string>
+    <string name="slot_load_warning">Loading returns to the saved moment; anything played since is lost.</string>
+    <string name="slot_empty">Empty slot.</string>
+    <string name="slot_overwrite">Overwrite</string>
+    <string name="slot_save_here">Save here</string>
+    <string name="slot_load">Load</string>
+    <string name="saving_state">Saving state…</string>
+    <string name="loading_state">Loading state…</string>
+
+    <string name="restart_title">Restart to apply</string>
+    <string name="restart_message">The new setting applies when the game restarts. Anything you have not saved is lost.</string>
+    <string name="restart_now">Restart now</string>
+    <string name="restart_later">Later</string>
+
+    <string name="close">Close</string>
+    <string name="cancel">Cancel</string>
+
+    <string name="edit_reset">Reset</string>
+    <string name="edit_done">Done</string>
+    <string name="edit_hint">Drag a control to move it. − / + resize the selected one.</string>
+
+    <string name="gpu_driver_title">GPU driver</string>
+    <string name="gpu_driver_running">Running on: %1$s</string>
+    <string name="gpu_driver_system">System driver (default)</string>
+    <string name="gpu_driver_install">Install…</string>
+    <string name="gpu_driver_remove">Remove…</string>
+    <string name="gpu_driver_remove_title">Remove a driver</string>
+    <string name="gpu_driver_installing">Installing driver…</string>
+    <string name="gpu_driver_installed">Installed: %1$s</string>
+    <string name="gpu_driver_install_failed">Could not install the driver: %1$s</string>
+    <string name="gpu_driver_removed">Removed: %1$s</string>
+    <string name="gpu_driver_fallback">The custom GPU driver did not load; using the system driver.</string>
+    <string name="gpu_driver_crashed">%1$s crashed. Using the system driver.</string>
+    <string name="import_saves_title">Import saves</string>
+    <string name="import_saves_message">Pick a folder with %1$s saves from a PSP or PPSSPP: a save folder such as %1$sS0, the SAVEDATA folder, or the PSP folder above it. Encrypted saves are decrypted on the way in. A save with the same name here is kept in a backup.\n\nAndroid does not let apps open PPSSPP\'s own folder under Android/data: copy its PSP/SAVEDATA folder somewhere else first, or point PPSSPP\'s memory stick to a normal folder.</string>
+    <string name="import_saves_choose">Choose folder</string>
+    <string name="import_saves_working">Importing saves…</string>
+    <string name="import_saves_done">Imported: %1$s</string>
+    <string name="import_saves_none">No %1$s saves in that folder.</string>
+    <string name="import_saves_failed">Not imported: %1$s</string>
+</resources>

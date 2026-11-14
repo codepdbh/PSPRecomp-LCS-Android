@@ -538,6 +538,31 @@ void ge_gpu_backend_accumulate_hardware_triangles(
     std::span<const GeGpuVertex> vertices,
     std::span<const std::uint32_t> triangle_indices) noexcept;
 
+#if defined(__ANDROID__)
+// Deferred GE work (Vulkan on Android). Draws reach the backend in GE order
+// through one queue that a decode thread drains, so the per-vertex decode of
+// hardware-transformed draws runs beside the game thread instead of on it.
+// Everything that reads the texture cache or other game-thread state is
+// decided when the draw is queued, on the game thread.
+struct GeGpuTextureResolution {
+    std::uint64_t key{};
+    bool textured{};
+    bool feedback{};
+    bool world_target{};
+};
+// Game thread, at draw time: the texture state the draw is recorded with.
+GeGpuTextureResolution ge_gpu_backend_begin_hardware_draw(const GeGpuDrawDescriptor &draw) noexcept;
+// Decode thread (or inline when deferral is off): records a resolved draw.
+void ge_gpu_backend_accumulate_hardware_triangles_resolved(
+    const GeGpuDrawDescriptor &draw, const GeGpuHardwareTransform &transform,
+    std::span<const GeGpuVertex> vertices, std::span<const std::uint32_t> triangle_indices,
+    const GeGpuTextureResolution &texture) noexcept;
+// Runs `work` on the decode thread after everything queued before it. False:
+// deferral is off; the caller does the work itself, now.
+bool ge_gpu_backend_defer(void (*work)(void *), void *context) noexcept;
+[[nodiscard]] bool ge_gpu_backend_deferral_enabled() noexcept;
+#endif
+
 // Stage 45.4 DX12 fast path for the dominant VCS world vertex format
 // (vtype 0x000115: u8 UV + 5551 colour + s16 XYZ, 10-byte stride).
 // The renderer snapshots the untouched PSP bytes and lets the DX12 vertex

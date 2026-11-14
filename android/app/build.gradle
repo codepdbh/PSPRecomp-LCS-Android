@@ -49,6 +49,10 @@ android {
             applicationId "com.psprecomp.vcs"
             manifestPlaceholders = [appLabel: "VCS Android"]
             buildConfigField "String", "GAME_FOLDER", "\"VCS\""
+            // Save import: the title's savedata name. VCS's savedata key is not
+            // known yet, so only unencrypted VCS saves can be imported.
+            buildConfigField "String", "GAME_ID", "\"ULUS10160\""
+            buildConfigField "String", "SAVE_KEY", "\"\""
             externalNativeBuild { cmake { arguments "-DPSPRECOMP_GUEST_TITLE=vcs" } }
         }
         lcs {
@@ -61,11 +65,24 @@ android {
             versionName "0.1.2-beta"
             manifestPlaceholders = [appLabel: "LCS Android"]
             buildConfigField "String", "GAME_FOLDER", "\"LCS\""
+            // The key LCS hands the savedata utility, to decrypt saves made on
+            // a PSP or in PPSSPP (mode 3).
+            buildConfigField "String", "GAME_ID", "\"ULUS10041\""
+            buildConfigField "String", "SAVE_KEY", "\"70558ac5b3b7470cb0e0c271d0f5ba56\""
             externalNativeBuild { cmake { arguments "-DPSPRECOMP_GUEST_TITLE=lcs" } }
         }
     }
 
     ndkVersion "28.2.13676358"
+
+    // Native libraries are installed as files in nativeLibraryDir, not read
+    // from the APK: libadrenotools loads its hook libraries from there when a
+    // custom GPU driver is selected.
+    packaging {
+        jniLibs {
+            useLegacyPackaging true
+        }
+    }
 
     externalNativeBuild {
         cmake {
