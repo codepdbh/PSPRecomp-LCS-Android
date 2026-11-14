@@ -7,6 +7,7 @@
 #include "psprecomp/runtime.hpp"
 #include "psprecomp/sha256.hpp"
 #include "vcs_config.hpp"
+#include "vcs_game_fs.hpp"
 #include "vcs_hdr_post.hpp"
 #include "vcs_project2dfx.hpp"
 #include "vcs_profile.hpp"
@@ -94,10 +95,27 @@ void tune_game_thread() {
                         chosen, fastest, pinned ? "pinned" : "not pinned", raised ? "raised" : "unchanged");
 }
 
-void run_game(std::filesystem::path root, std::filesystem::path app_data) {
+// image_fd >= 0: the game is read from that disc image, mounted at `root`, and
+// `decrypted_elf` is its executable decrypted by the app. Otherwise `root` is
+// an unpacked PSP_GAME folder holding the executable itself.
+void run_game(std::filesystem::path root, std::filesystem::path app_data, int image_fd,
+              std::filesystem::path decrypted_elf) {
     try {
-        const std::filesystem::path elf_path =
-            root / "PSP_GAME/SYSDIR/EBOOT_DECRYPTED.ELF";
+        if (image_fd >= 0) {
+            std::string error;
+            if (!vcs::game_fs::mount_image(image_fd, root, error)) {
+                set_status(std::string(vcs::host_text("No se pudo abrir la imagen del juego: ",
+                                                      "Could not open the game image: ")) + error);
+                g_game_started.store(false, std::memory_order_release);
+                return;
+            }
+            __android_log_print(ANDROID_LOG_INFO, kLogTag, "game read from its disc image, mounted at %s",
+                                root.string().c_str());
+        } else {
+            vcs::game_fs::set_game_root(root);
+        }
+        const std::filesystem::path elf_path = !decrypted_elf.empty()
+            ? decrypted_elf : root / "PSP_GAME/SYSDIR/EBOOT_DECRYPTED.ELF";
 #if defined(PSPRECOMP_TITLE_LCS)
         constexpr char kFolder[] = "LCS";
         constexpr char kTitle[] = "Grand Theft Auto: Liberty City Stories";
@@ -119,7 +137,9 @@ void run_game(std::filesystem::path root, std::filesystem::path app_data) {
             return;
         }
         for (const auto &path : required) {
-            if (!std::filesystem::exists(path)) {
+            const bool present = vcs::game_fs::inside(path) ? vcs::game_fs::stat(path).has_value()
+                                                            : std::filesystem::exists(path);
+            if (!present) {
                 set_status(vcs::host_text("La carpeta ", "The ") + std::string(kFolder) +
                            vcs::host_text(" está incompleta: falta ", " folder is incomplete: missing ") +
                            path.filename().string() + ".");
@@ -315,15 +335,17 @@ Java_com_psprecomp_vcs_MainActivity_nativeSetCameraStick(JNIEnv *, jclass, jint 
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_psprecomp_vcs_MainActivity_nativeStartGame(JNIEnv *env, jclass,
-        jstring root, jstring app_data) {
+        jstring root, jstring app_data, jint image_fd, jstring decrypted_elf) {
     std::lock_guard lock(g_thread_mutex);
     if (g_game_started.exchange(true, std::memory_order_acq_rel)) return;
     g_stop_requested.store(false, std::memory_order_release);
     const std::string root_path = java_string(env, root);
     const std::string app_path = java_string(env, app_data);
+    const std::string elf_path = decrypted_elf != nullptr ? java_string(env, decrypted_elf) : std::string{};
+    const int fd = static_cast<int>(image_fd);
     if (g_game_thread.joinable()) g_game_thread.join();
-    g_game_thread = std::thread([root_path, app_path] {
-        run_game(root_path, app_path);
+    g_game_thread = std::thread([root_path, app_path, fd, elf_path] {
+        run_game(root_path, app_path, fd, elf_path);
     });
 }
 

@@ -91,13 +91,14 @@
 
     <string name="rom_title_first">Select your game</string>
     <string name="rom_title">Game image</string>
-    <string name="rom_message_first">Pick your own %1$s disc image (.iso or .cso). The game is copied into the app\'s storage and its executable decrypted on the way, which takes a minute; after that the image is not needed.\n\nAlready set up in Internal storage/%2$s? Use that folder instead.</string>
-    <string name="rom_message">Pick your own %1$s disc image (.iso or .cso) to set the game up again from it. The game restarts afterwards.</string>
+    <string name="rom_message_first">Pick your own %1$s disc image (.iso or .cso). The game is read from it as it is, from internal storage or an SD card; nothing is copied. Keep the image where it is.
+
+Already set up in Internal storage/%2$s? Use that folder instead.</string>
+    <string name="rom_message">Pick your own %1$s disc image (.iso or .cso). The game reads it as it is; nothing is copied. The game restarts afterwards.</string>
     <string name="rom_choose">Choose image…</string>
     <string name="rom_use_folder">Use folder</string>
-    <string name="rom_installing">Setting up the game</string>
+    <string name="rom_installing">Game image</string>
     <string name="rom_checking">Checking the image…</string>
-    <string name="rom_progress">Copying: %1$d of %2$d MB</string>
     <string name="rom_installed">Game ready.</string>
     <string name="rom_installed_restart">Game ready. Restarting…</string>
     <string name="rom_failed_title">Could not set the game up</string>
@@ -106,7 +107,6 @@
     <string name="rom_wrong_game">This image is %1$s; this app needs %2$s.</string>
     <string name="rom_decrypt_failed">Could not decrypt the game\'s executable: %1$s</string>
     <string name="rom_wrong_version">This %1$s image has a different executable from the one this app was built from, so it cannot run here.</string>
-    <string name="rom_no_space">Not enough free space: %1$d MB needed, %2$d MB free.</string>
 
     <string name="import_saves_message_ppsspp">Import your %1$s saves from PPSSPP, or from any folder with saves from a PSP or PPSSPP. Encrypted saves are decrypted on the way in. A save with the same name here is kept in a backup.\n\nFrom PPSSPP: the folder picker opens on PPSSPP\'s SAVEDATA folder; tap \"Use this folder\" and allow access.</string>
     <string name="import_ppsspp_title">Saves from PPSSPP</string>
@@ -157,4 +157,10 @@
     <string name="touch_off">Off (Back opens the menu)</string>
     <string name="gfx_applies_live">Changes apply when you return to the game.</string>
     <string name="gfx_mipmaps">Mipmaps (the game\'s own)</string>
+    <string name="rom_missing">Game image not found: %1$s</string>
+    <string name="rom_missing_title">Game image not found</string>
+    <string name="rom_missing_message">%1$s cannot be opened. If it is on an SD card, put the card back and tap Retry; if the file was moved or deleted, choose it again.</string>
+    <string name="rom_retry">Retry</string>
+    <string name="sd_warning_title">Game image on an SD card</string>
+    <string name="sd_warning_message">The game reads its data from the SD card while you play. A card is slower to answer than internal storage, so you may notice a short hitch now and then when the game loads a new area, for example while driving fast.\n\nFor the smoothest play, copy the image to internal storage and choose it there (menu → Game image).</string>
 </resources>

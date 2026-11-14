@@ -153,6 +153,7 @@ set(VCS_HDR_POST_SOURCE host/vcs_hdr_post_dx12_stub.cpp)
 set(VCS_HOST_SOURCES
     host/vcs_bootstrap_paths.cpp
     host/vcs_profile.cpp
+    host/vcs_game_fs.cpp
     host/vcs_native_fast_paths.cpp
     host/framebuffer_capture.cpp
     host/display_window.cpp
@@ -179,6 +180,7 @@ set(VCS_HOST_SOURCES
 if(ANDROID)
     add_library(vcs_guest_core STATIC
         host/vcs_profile.cpp
+        host/vcs_game_fs.cpp
         host/vcs_native_fast_paths.cpp
         host/framebuffer_capture.cpp
         host/vcs_config.cpp
@@ -234,7 +236,10 @@ if(ANDROID)
     # Vulkan is reached through volk (dlopen of the system libvulkan.so, or a
     # custom driver loaded by libadrenotools), so it is not linked here.
     target_link_libraries(vcs_guest_core PRIVATE psprecomp_core vcs_at3_standalone ${CMAKE_DL_LIBS}
-                          android log aaudio)
+                          android log aaudio z)
+    # The game read straight from a CSO image (vcs_game_fs.cpp) inflates its
+    # blocks with the platform's zlib.
+    target_compile_definitions(vcs_guest_core PRIVATE VCS_HAVE_ZLIB=1)
     set_target_properties(vcs_guest_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
     # Custom GPU drivers (Turnip, newer Qualcomm builds) through libadrenotools,
     # BSD-2-Clause. It supports arm64 only; the 32-bit APK keeps the system driver.

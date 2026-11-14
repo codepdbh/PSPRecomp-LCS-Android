@@ -46,7 +46,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private static native void nativeSetDisplaySize(int width, int height);
     private static native void nativeSetInput(int buttons, int analogX, int analogY,
                                               boolean accelerate, boolean brake);
-    private static native void nativeStartGame(String gameRoot, String appDataDirectory);
+    private static native void nativeStartGame(String gameRoot, String appDataDirectory,
+                                               int imageFd, String decryptedElf);
     private static native void nativeStopGame();
     private static native String nativeSaveState(boolean save, String file);
     private static native void nativeAddCameraMotion(float dx, float dy);
@@ -298,8 +299,33 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         return null;
     }
 
+    private boolean imageMissingShown;
+
     private void maybeStartGame() {
         if (startRequested || !surfaceReady || installing) return;
+        // The chosen disc image, read as it is.
+        Uri image = GameInstaller.imageUri(this);
+        if (image != null) {
+            int fd = GameInstaller.openImage(this, image);
+            if (fd < 0) {
+                statusView.setVisibility(View.VISIBLE);
+                statusView.setText(getString(R.string.rom_missing, GameInstaller.imageName(image)));
+                if (!imageMissingShown) {
+                    imageMissingShown = true;
+                    showImageMissingDialog(image);
+                }
+                return;
+            }
+            GameInstaller.removeUnpackedCopy(this);
+            startRequested = true;
+            gameStartAt = SystemClock.uptimeMillis();
+            applyLowEndDefaultsOnce();
+            applyGpuDriver();
+            nativeStartGame(GameInstaller.installedRoot(this).getAbsolutePath(), getFilesDir().getAbsolutePath(),
+                fd, GameInstaller.decryptedElf(this).getAbsolutePath());
+            maybeWarnRemovableStorage(image);
+            return;
+        }
         File gameRoot = findGameRoot();
         if (gameRoot == null) {
             statusView.setVisibility(View.VISIBLE);
@@ -314,7 +340,41 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         gameStartAt = SystemClock.uptimeMillis();
         applyLowEndDefaultsOnce(); // before the native side reads the INI
         applyGpuDriver();          // before the renderer starts
-        nativeStartGame(gameRoot.getAbsolutePath(), getFilesDir().getAbsolutePath());
+        nativeStartGame(gameRoot.getAbsolutePath(), getFilesDir().getAbsolutePath(), -1, null);
+    }
+
+    /** The image is gone: a removed card, a moved or deleted file. */
+    private void showImageMissingDialog(Uri image) {
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(R.string.rom_missing_title)
+            .setMessage(getString(R.string.rom_missing_message, GameInstaller.imageName(image)))
+            .setPositiveButton(R.string.rom_choose, (d, w) -> pickGameImage())
+            .setNeutralButton(R.string.rom_retry, (d, w) -> {
+                imageMissingShown = false;
+                maybeStartGame();
+            })
+            .setNegativeButton(R.string.close, null)
+            .setOnDismissListener(d -> hideSystemBars())
+            .show();
+    }
+
+    /**
+     * Once per image: reading the game from an SD card works, but a card
+     * answers a cold read in 6-12 ms (measured on the Retroid Pocket 5) where
+     * internal storage takes well under one, and the game thread waits for it,
+     * so a frame is now and then late when a new area streams in.
+     */
+    private void maybeWarnRemovableStorage(Uri image) {
+        if (!GameInstaller.onRemovableStorage(image)) return;
+        android.content.SharedPreferences prefs = getSharedPreferences("game", Context.MODE_PRIVATE);
+        if (image.toString().equals(prefs.getString("sd_warning_shown_for", null))) return;
+        prefs.edit().putString("sd_warning_shown_for", image.toString()).apply();
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(R.string.sd_warning_title)
+            .setMessage(R.string.sd_warning_message)
+            .setPositiveButton(android.R.string.ok, null)
+            .setOnDismissListener(d -> hideSystemBars())
+            .show();
     }
 
     // --- Physical controllers --------------------------------------------------------------
@@ -662,7 +722,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void pickGameImage() {
         Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT)
             .addCategory(Intent.CATEGORY_OPENABLE)
-            .setType("*/*");
+            .setType("*/*")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         try {
             startActivityForResult(pick, REQUEST_GAME_IMAGE);
         } catch (android.content.ActivityNotFoundException e) {
@@ -670,10 +731,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
     }
 
-    /** Copies the game out of the image (GameInstaller), with a progress dialog. */
+    /**
+     * Checks the chosen image and decrypts its executable (GameInstaller);
+     * nothing is copied, the game reads the image itself.
+     */
     private void installGameImage(Uri image) {
         installing = true;
-        final boolean restartAfter = startRequested; // the running game reads the old copy
+        final boolean restartAfter = startRequested; // the running game reads the old one
         float dp = getResources().getDisplayMetrics().density;
         AlertDialog.Builder progressBuilder =
             new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert);
@@ -683,7 +747,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         content.setPadding(Math.round(24 * dp), Math.round(8 * dp), Math.round(24 * dp), Math.round(16 * dp));
         android.widget.ProgressBar bar = new android.widget.ProgressBar(themed, null,
             android.R.attr.progressBarStyleHorizontal);
-        bar.setMax(1000);
+        bar.setIndeterminate(true);
         TextView label = new TextView(themed);
         label.setTextAppearance(android.R.style.TextAppearance_DeviceDefault_Medium);
         label.setText(R.string.rom_checking);
@@ -696,17 +760,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             .show();
         new Thread(() -> {
             String failure = null;
-            final long[] last = {0};
             try {
-                new GameInstaller(this, BuildConfig.GAME_ID, BuildConfig.ELF_SHA256).install(image, (done, total) -> {
-                    long now = SystemClock.uptimeMillis();
-                    if (now - last[0] < 100 && done < total) return;
-                    last[0] = now;
-                    runOnUiThread(() -> {
-                        bar.setProgress((int) (done * 1000 / Math.max(1, total)));
-                        label.setText(getString(R.string.rom_progress, done >> 20, total >> 20));
-                    });
-                });
+                new GameInstaller(this, BuildConfig.GAME_ID, BuildConfig.ELF_SHA256).select(image);
             } catch (GameInstaller.InstallException e) {
                 failure = e.getMessage();
             } catch (IOException | RuntimeException e) {
@@ -732,10 +787,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     return;
                 }
                 Toast.makeText(this, R.string.rom_installed, Toast.LENGTH_SHORT).show();
+                imageMissingShown = false;
                 maybeStartGame();
                 offerPpssppSaveImport();
             });
-        }, "VCSGameInstall").start();
+        }, "VCSGameImage").start();
     }
 
     // --- Saves from PPSSPP -----------------------------------------------------------------

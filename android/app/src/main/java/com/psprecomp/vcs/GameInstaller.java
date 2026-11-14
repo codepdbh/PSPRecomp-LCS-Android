@@ -1,8 +1,11 @@
 package com.psprecomp.vcs;
 
 import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.ParcelFileDescriptor;
+import android.provider.DocumentsContract;
 
 import java.io.Closeable;
 import java.io.File;
@@ -22,21 +25,16 @@ import java.util.zip.DataFormatException;
 import java.util.zip.Inflater;
 
 /**
- * Sets the game up from the user's own disc image (ISO or CSO): copies its
- * PSP_GAME folder into the app's own storage and decrypts the executable
- * (PspEbootDecrypter), so the app needs no file-access permission and no
- * executable dumped through an emulator.
- *
- * The copy goes to a ".partial" folder first and is renamed into place once
- * complete, so an interrupted install never looks like a finished one.
+ * The user's own disc image (ISO or CSO), which the game is read from as it
+ * is: nothing is unpacked. Choosing one checks that it is the right game,
+ * decrypts its executable (PspEbootDecrypter) into the app's storage -- the
+ * only part kept -- and remembers the image, with permission to open it again
+ * on later starts. Each start hands the native side an open descriptor of it.
  */
 final class GameInstaller {
     private static final int SECTOR = 2048;
-
-    interface Progress {
-        /** Called from the installing thread; done and total are in bytes. */
-        void update(long done, long total);
-    }
+    private static final String PREFS = "game";
+    private static final String KEY_IMAGE = "image_uri";
 
     static final class InstallException extends Exception {
         InstallException(String message) { super(message); }
@@ -52,28 +50,113 @@ final class GameInstaller {
         this.elfSha256 = elfSha256 == null ? "" : elfSha256.toLowerCase(Locale.ROOT);
     }
 
-    /** Where an installed copy lives: <root>/PSP_GAME/... */
+    /**
+     * Where the game's files appear to the native side: the image is mounted
+     * here (and older versions unpacked it here). Save states name files under
+     * this path, so it stays the same whichever way the game is read.
+     */
     static File installedRoot(Context context) {
         File base = context.getExternalFilesDir(null);
         if (base == null) base = context.getFilesDir();
         return new File(base, "game");
     }
 
+    /** An unpacked copy from an older version of the app. */
     static boolean isInstalled(Context context) {
         return new File(installedRoot(context), "PSP_GAME/SYSDIR/EBOOT_DECRYPTED.ELF").isFile();
     }
 
-    void install(Uri image, Progress progress) throws IOException, InstallException {
+    /** The executable decrypted from the chosen image. */
+    static File decryptedElf(Context context) {
+        return new File(new File(context.getFilesDir(), "image"), "EBOOT_DECRYPTED.ELF");
+    }
+
+    /** The chosen image, or null. */
+    static Uri imageUri(Context context) {
+        String text = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_IMAGE, null);
+        return text == null || !decryptedElf(context).isFile() ? null : Uri.parse(text);
+    }
+
+    /** An open descriptor of the chosen image for the native side, or -1 (moved, card removed). */
+    static int openImage(Context context, Uri image) {
+        try {
+            ParcelFileDescriptor descriptor = context.getContentResolver().openFileDescriptor(image, "r");
+            return descriptor == null ? -1 : descriptor.detachFd();
+        } catch (IOException | RuntimeException e) {
+            return -1;
+        }
+    }
+
+    /** True for an image on a removable card rather than internal storage. */
+    static boolean onRemovableStorage(Uri image) {
+        try {
+            if (!"com.android.externalstorage.documents".equals(image.getAuthority())) return false;
+            String id = DocumentsContract.getDocumentId(image);
+            return !id.startsWith("primary:") && !id.startsWith("home:");
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /** A display name for messages: the image's file name. */
+    static String imageName(Uri image) {
+        String path = image.getLastPathSegment();
+        if (path == null) return "?";
+        int slash = Math.max(path.lastIndexOf('/'), path.lastIndexOf(':'));
+        return slash >= 0 ? path.substring(slash + 1) : path;
+    }
+
+    /** Checks the image, decrypts its executable and remembers it. */
+    void select(Uri image) throws IOException, InstallException {
+        byte[] elf;
         try (ParcelFileDescriptor descriptor = context.getContentResolver().openFileDescriptor(image, "r")) {
             if (descriptor == null) throw new IOException("cannot open the file");
             try (FileInputStream stream = new FileInputStream(descriptor.getFileDescriptor());
                  Disc disc = Disc.open(stream.getChannel())) {
-                install(disc, progress);
+                elf = checkAndDecrypt(disc);
+            }
+        }
+        File target = decryptedElf(context);
+        File folder = target.getParentFile();
+        if (folder != null && !folder.isDirectory() && !folder.mkdirs())
+            throw new IOException("cannot create " + folder);
+        File partial = new File(folder, target.getName() + ".partial");
+        try (OutputStream out = new FileOutputStream(partial)) {
+            out.write(elf);
+        }
+        if (!partial.renameTo(target)) throw new IOException("cannot store the executable");
+        try {
+            context.getContentResolver().takePersistableUriPermission(image, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (SecurityException ignored) {
+            // A provider without persistable grants: works until the app restarts.
+        }
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String previous = prefs.getString(KEY_IMAGE, null);
+        prefs.edit().putString(KEY_IMAGE, image.toString()).apply();
+        if (previous != null && !previous.equals(image.toString())) {
+            try {
+                context.getContentResolver().releasePersistableUriPermission(Uri.parse(previous),
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (SecurityException ignored) {
             }
         }
     }
 
-    private void install(Disc disc, Progress progress) throws IOException, InstallException {
+    /**
+     * Removes the unpacked copy an older version made, once the image is what
+     * the game reads. Only before the game starts: it may be reading the copy.
+     */
+    static void removeUnpackedCopy(Context context) {
+        File root = installedRoot(context);
+        File partial = new File(root.getParentFile(), "game.partial");
+        if (!root.exists() && !partial.exists()) return;
+        new Thread(() -> {
+            deleteRecursively(root);
+            deleteRecursively(partial);
+        }, "VCSRemoveCopy").start();
+    }
+
+    private byte[] checkAndDecrypt(Disc disc) throws IOException, InstallException {
         Iso iso = new Iso(disc);
         Iso.Entry psp = iso.find(iso.root(), "PSP_GAME");
         if (psp == null || !psp.directory)
@@ -86,8 +169,6 @@ final class GameInstaller {
         Iso.Entry sysdir = iso.find(psp, "SYSDIR");
         Iso.Entry eboot = sysdir == null ? null : iso.find(sysdir, "EBOOT.BIN");
         if (eboot == null) throw new InstallException(context.getString(R.string.rom_not_psp));
-
-        // The executable first: it fails fast on an image this build cannot run.
         byte[] elf;
         try {
             elf = PspEbootDecrypter.decrypt(iso.read(eboot));
@@ -96,71 +177,7 @@ final class GameInstaller {
         }
         if (!elfSha256.isEmpty() && !elfSha256.equals(sha256(elf)))
             throw new InstallException(context.getString(R.string.rom_wrong_version, gameId));
-
-        // Everything under PSP_GAME except the encrypted executables and the
-        // firmware update, which the app has no use for.
-        List<Iso.Entry> files = new ArrayList<>();
-        List<String> paths = new ArrayList<>();
-        collect(iso, psp, "PSP_GAME", files, paths);
-        long total = elf.length;
-        for (Iso.Entry file : files) total += file.size;
-
-        File root = installedRoot(context);
-        File partial = new File(root.getParentFile(), root.getName() + ".partial");
-        deleteRecursively(partial);
-        File parent = root.getParentFile();
-        if (parent != null && parent.getUsableSpace() < total + (64L << 20))
-            throw new InstallException(context.getString(R.string.rom_no_space,
-                (total >> 20) + 64, parent.getUsableSpace() >> 20));
-
-        long done = 0;
-        byte[] buffer = new byte[1 << 20];
-        for (int i = 0; i < files.size(); ++i) {
-            Iso.Entry file = files.get(i);
-            File target = new File(partial, paths.get(i));
-            File folder = target.getParentFile();
-            if (folder != null && !folder.isDirectory() && !folder.mkdirs())
-                throw new IOException("cannot create " + folder);
-            try (OutputStream out = new FileOutputStream(target)) {
-                long offset = (long) file.lba * SECTOR;
-                long left = file.size;
-                while (left > 0) {
-                    int n = (int) Math.min(buffer.length, left);
-                    disc.readFully(offset, buffer, n);
-                    out.write(buffer, 0, n);
-                    offset += n;
-                    left -= n;
-                    done += n;
-                    progress.update(done, total);
-                }
-            }
-        }
-        File elfFile = new File(partial, "PSP_GAME/SYSDIR/EBOOT_DECRYPTED.ELF");
-        File elfFolder = elfFile.getParentFile();
-        if (elfFolder != null && !elfFolder.isDirectory() && !elfFolder.mkdirs())
-            throw new IOException("cannot create " + elfFolder);
-        try (OutputStream out = new FileOutputStream(elfFile)) {
-            out.write(elf);
-        }
-        progress.update(total, total);
-
-        deleteRecursively(root);
-        if (!partial.renameTo(root)) throw new IOException("cannot move the game into place");
-    }
-
-    private static void collect(Iso iso, Iso.Entry folder, String path,
-                                List<Iso.Entry> files, List<String> paths) throws IOException {
-        for (Iso.Entry entry : iso.list(folder)) {
-            String child = path + "/" + entry.name;
-            String upper = child.toUpperCase(Locale.ROOT);
-            if (upper.equals("PSP_GAME/SYSDIR/UPDATE") || upper.equals("PSP_GAME/SYSDIR/EBOOT.BIN") ||
-                upper.equals("PSP_GAME/SYSDIR/BOOT.BIN")) continue;
-            if (entry.directory) collect(iso, entry, child, files, paths);
-            else {
-                files.add(entry);
-                paths.add(child);
-            }
-        }
+        return elf;
     }
 
     /** DISC_ID from PARAM.SFO, or "" when absent. */

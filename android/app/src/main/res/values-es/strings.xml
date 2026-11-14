@@ -90,13 +90,14 @@
 
     <string name="rom_title_first">Elige tu juego</string>
     <string name="rom_title">Imagen del juego</string>
-    <string name="rom_message_first">Elige tu propia imagen de disco de %1$s (.iso o .cso). El juego se copia al almacenamiento de la app y su ejecutable se descifra por el camino; tarda un minuto y después la imagen ya no hace falta.\n\n¿Ya lo tienes en Memoria interna/%2$s? Usa esa carpeta.</string>
-    <string name="rom_message">Elige tu propia imagen de disco de %1$s (.iso o .cso) para volver a preparar el juego desde ella. Después el juego se reinicia.</string>
+    <string name="rom_message_first">Elige tu propia imagen de disco de %1$s (.iso o .cso). El juego se lee de ella tal cual, de la memoria interna o de una tarjeta SD; no se copia nada. Deja la imagen donde está.
+
+¿Ya lo tienes en Memoria interna/%2$s? Usa esa carpeta.</string>
+    <string name="rom_message">Elige tu propia imagen de disco de %1$s (.iso o .cso). El juego la lee tal cual; no se copia nada. Después el juego se reinicia.</string>
     <string name="rom_choose">Elegir imagen…</string>
     <string name="rom_use_folder">Usar carpeta</string>
-    <string name="rom_installing">Preparando el juego</string>
+    <string name="rom_installing">Imagen del juego</string>
     <string name="rom_checking">Comprobando la imagen…</string>
-    <string name="rom_progress">Copiando: %1$d de %2$d MB</string>
     <string name="rom_installed">Juego listo.</string>
     <string name="rom_installed_restart">Juego listo. Reiniciando…</string>
     <string name="rom_failed_title">No se pudo preparar el juego</string>
@@ -105,7 +106,6 @@
     <string name="rom_wrong_game">Esta imagen es %1$s; esta app necesita %2$s.</string>
     <string name="rom_decrypt_failed">No se pudo descifrar el ejecutable del juego: %1$s</string>
     <string name="rom_wrong_version">Esta imagen de %1$s tiene un ejecutable distinto del que se usó para esta app, así que no puede funcionar aquí.</string>
-    <string name="rom_no_space">No hay espacio suficiente: hacen falta %1$d MB y quedan %2$d MB.</string>
 
     <string name="import_saves_message_ppsspp">Importa tus partidas de %1$s desde PPSSPP, o desde cualquier carpeta con partidas de una PSP o de PPSSPP. Las partidas cifradas se descifran al importarlas. Si aquí ya hay una con el mismo nombre, se guarda una copia.\n\nDesde PPSSPP: el selector se abre en la carpeta SAVEDATA de PPSSPP; toca \"Usar esta carpeta\" y permite el acceso.</string>
     <string name="import_ppsspp_title">Partidas de PPSSPP</string>
@@ -156,4 +156,10 @@
     <string name="touch_off">Desactivados (Atrás abre el menú)</string>
     <string name="gfx_applies_live">Los cambios se aplican al volver al juego.</string>
     <string name="gfx_mipmaps">Mipmaps (los del juego)</string>
+    <string name="rom_missing">No se encuentra la imagen del juego: %1$s</string>
+    <string name="rom_missing_title">No se encuentra la imagen del juego</string>
+    <string name="rom_missing_message">No se puede abrir %1$s. Si está en una tarjeta SD, vuelve a ponerla y toca Reintentar; si el archivo se movió o se borró, elígelo de nuevo.</string>
+    <string name="rom_retry">Reintentar</string>
+    <string name="sd_warning_title">Imagen del juego en una tarjeta SD</string>
+    <string name="sd_warning_message">El juego lee sus datos de la tarjeta SD mientras juegas. Una tarjeta tarda más en responder que la memoria interna, así que de vez en cuando puedes notar un pequeño tirón cuando el juego carga una zona nueva, por ejemplo al conducir rápido.\n\nPara que vaya lo más fluido posible, copia la imagen a la memoria interna y elígela allí (menú → Imagen del juego).</string>
 </resources>
