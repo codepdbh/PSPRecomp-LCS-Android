@@ -81,11 +81,17 @@ final class SaveImporter {
         final String id;
         final String name;
         final boolean directory;
+        final long lastModified; // ms since the epoch, 0 when unknown
 
         Doc(String id, String name, boolean directory) {
+            this(id, name, directory, 0);
+        }
+
+        Doc(String id, String name, boolean directory, long lastModified) {
             this.id = id;
             this.name = name;
             this.directory = directory;
+            this.lastModified = lastModified;
         }
     }
 
@@ -93,11 +99,13 @@ final class SaveImporter {
         List<Doc> out = new ArrayList<>();
         Uri uri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentId);
         String[] columns = {DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-            DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE};
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED};
         try (Cursor cursor = resolver.query(uri, columns, null, null, null)) {
             while (cursor != null && cursor.moveToNext()) {
                 out.add(new Doc(cursor.getString(0), cursor.getString(1),
-                    DocumentsContract.Document.MIME_TYPE_DIR.equals(cursor.getString(2))));
+                    DocumentsContract.Document.MIME_TYPE_DIR.equals(cursor.getString(2)),
+                    cursor.isNull(3) ? 0 : cursor.getLong(3)));
             }
         }
         return out;
@@ -188,16 +196,25 @@ final class SaveImporter {
         File target = new File(staging, name);
         if (!target.mkdirs()) throw new IOException("cannot create " + target);
 
+        // Keep the save's own dates: the game loads the newest save at boot,
+        // judged by the folder's modification time.
+        long newest = save.lastModified;
         for (String dataName : dataFiles) {
             Doc doc = files.get(dataName.toUpperCase(Locale.ROOT));
             if (doc == null) throw new IOException(dataName + " is missing");
             byte[] bytes = read(tree, doc);
             if (mode != 0) bytes = PspSaveCrypto.decrypt(bytes, mode, gameKey, sfo.fileHashes.get(dataName));
-            write(new File(target, dataName.toUpperCase(Locale.ROOT)), bytes);
+            File out = new File(target, dataName.toUpperCase(Locale.ROOT));
+            write(out, bytes);
+            keepDate(out, doc.lastModified);
+            newest = Math.max(newest, doc.lastModified);
         }
         for (String aux : AUXILIARY) {
             Doc doc = files.get(aux);
-            if (doc != null) write(new File(target, aux), read(tree, doc));
+            if (doc == null) continue;
+            File out = new File(target, aux);
+            write(out, read(tree, doc));
+            keepDate(out, doc.lastModified);
         }
 
         File existing = new File(root, name);
@@ -208,7 +225,13 @@ final class SaveImporter {
         }
         root.mkdirs();
         if (!target.renameTo(existing)) throw new IOException("cannot move " + name + " into place");
+        keepDate(existing, newest);
         deleteRecursively(staging);
+    }
+
+    private static void keepDate(File file, long lastModified) {
+        //noinspection ResultOfMethodCallIgnored
+        if (lastModified > 0) file.setLastModified(lastModified);
     }
 
     private static void write(File file, byte[] bytes) throws IOException {

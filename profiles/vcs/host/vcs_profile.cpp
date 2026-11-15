@@ -2311,6 +2311,38 @@ std::filesystem::path savedata_root(const psprecomp::Runtime &runtime) {
     return runtime.game_root() / "PSP" / "SAVEDATA";
 }
 
+// A guest path on the host. The memory stick's save folder, ms0:/PSP/SAVEDATA,
+// is the folder the savedata utility reads and writes (savedata_root), so the
+// game's own listing of it sees the same saves: LCS lists it at boot to find
+// and load the newest one, and starts a new game when it finds none.
+std::filesystem::path translate_guest_path(const psprecomp::Runtime &runtime, const std::string &psp_path) {
+    const auto colon = psp_path.find(':');
+    if (colon != std::string::npos) {
+        std::string device = psp_path.substr(0u, colon);
+        std::transform(device.begin(), device.end(), device.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (device == "ms0" || device == "fatms0") {
+            std::string rest = psp_path.substr(colon + 1u);
+            std::replace(rest.begin(), rest.end(), '\\', '/');
+            while (!rest.empty() && rest.front() == '/') rest.erase(rest.begin());
+            std::string upper = rest;
+            std::transform(upper.begin(), upper.end(), upper.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            constexpr std::string_view kSaveFolder = "PSP/SAVEDATA";
+            if (upper.starts_with(kSaveFolder) &&
+                (upper.size() == kSaveFolder.size() || upper[kSaveFolder.size()] == '/')) {
+                std::filesystem::path native = savedata_root(runtime);
+                for (const auto &part : std::filesystem::path(rest.substr(kSaveFolder.size()))) {
+                    if (part == "..") throw psprecomp::Error("Rejected PSP path traversal: " + psp_path);
+                    if (part != "." && part != "/" && !part.empty()) native /= part;
+                }
+                return native;
+            }
+        }
+    }
+    return runtime.translate_path(psp_path);
+}
+
 std::filesystem::path savedata_directory(const psprecomp::Runtime &runtime, std::uint32_t parameter_address) {
     const std::string game = safe_savedata_component(read_fixed_string(
         runtime.memory(), parameter_address + kSavedataGameNameOffset, 13u));
@@ -2386,6 +2418,10 @@ std::uint32_t save_savedata_file(psprecomp::Runtime &runtime, std::uint32_t para
             return 0x80110385u;
         }
     }
+    // Rewriting files in place leaves the folder's time alone, but the game
+    // picks the save to load at boot by that time: mark the folder as saved now.
+    std::error_code touch_error;
+    std::filesystem::last_write_time(path.parent_path(), std::filesystem::file_time_type::clock::now(), touch_error);
     return 0u;
 }
 
@@ -6310,7 +6346,7 @@ void register_async_and_extra_io(psprecomp::Runtime &runtime, Open io_open, Read
     runtime.register_hle("IoFileMgrForUser", 0x06A70004u,
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
             std::error_code error;
-            const auto native = rt.translate_path(rt.memory().read_c_string(ctx.gpr[4]));
+            const auto native = translate_guest_path(rt, rt.memory().read_c_string(ctx.gpr[4]));
             const bool existed = std::filesystem::is_directory(native, error);
             std::filesystem::create_directories(native, error);
             ctx.set_gpr(2, existed ? 0x80010011u : (error ? 0x80010002u : 0u));
@@ -6319,8 +6355,8 @@ void register_async_and_extra_io(psprecomp::Runtime &runtime, Open io_open, Read
     runtime.register_hle("IoFileMgrForUser", 0x779103A0u,
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
             std::error_code error;
-            std::filesystem::rename(rt.translate_path(rt.memory().read_c_string(ctx.gpr[4])),
-                                    rt.translate_path(rt.memory().read_c_string(ctx.gpr[5])), error);
+            std::filesystem::rename(translate_guest_path(rt, rt.memory().read_c_string(ctx.gpr[4])),
+                                    translate_guest_path(rt, rt.memory().read_c_string(ctx.gpr[5])), error);
             ctx.set_gpr(2, error ? 0x80010002u : 0u);
         });
 }
@@ -8580,6 +8616,14 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             }
             savedata_utility = SavedataUtilityState{UtilityStatus::Init, parameter, false};
             rt.memory().store32(parameter + kUtilityCommonResultOffset, 0u);
+#if defined(__ANDROID__)
+            __android_log_print(ANDROID_LOG_INFO, "VCSSave", "init mode=%u game=%s save=%s file=%s size=0x%X",
+                rt.memory().load32(parameter + kSavedataModeOffset),
+                read_fixed_string(rt.memory(), parameter + kSavedataGameNameOffset, 13u).c_str(),
+                read_fixed_string(rt.memory(), parameter + kSavedataSaveNameOffset, 20u).c_str(),
+                read_fixed_string(rt.memory(), parameter + kSavedataFileNameOffset, 13u).c_str(),
+                declared_size);
+#endif
             if (std::getenv("PSPRECOMP_TRACE") != nullptr) {
                 std::cerr << "[hle] savedata init mode=" << rt.memory().load32(parameter + kSavedataModeOffset)
                           << " game=" << read_fixed_string(rt.memory(), parameter + kSavedataGameNameOffset, 13u)
@@ -8602,6 +8646,9 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
                 rt.memory().store32(savedata_utility.parameter_address + kUtilityCommonResultOffset, result);
                 savedata_utility.operation_complete = true;
                 savedata_utility.status = UtilityStatus::Quit;
+#if defined(__ANDROID__)
+                __android_log_print(ANDROID_LOG_INFO, "VCSSave", "result=0x%08X", result);
+#endif
                 if (std::getenv("PSPRECOMP_TRACE") != nullptr) {
                     std::cerr << "[hle] savedata operation result=0x" << std::hex << std::uppercase << result
                               << std::nouppercase << std::dec << "\n";
@@ -10254,7 +10301,7 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
     runtime.register_hle("IoFileMgrForUser", 0xB29DDF9Cu,
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
             try {
-                const auto native = rt.translate_path(rt.memory().read_c_string(ctx.gpr[4]));
+                const auto native = translate_guest_path(rt, rt.memory().read_c_string(ctx.gpr[4]));
                 DirectoryHandle handle;
                 if (game_fs::inside(native)) {
                     std::vector<game_fs::Entry> listing;
@@ -10474,7 +10521,7 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
                 return;
             }
             std::error_code error;
-            const auto native = rt.translate_path(path);
+            const auto native = translate_guest_path(rt, path);
             const auto image_entry = game_fs::stat(native);
             const bool in_image = game_fs::inside(native);
             const bool directory = in_image ? image_entry && image_entry->directory
@@ -10530,7 +10577,7 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
     // uses (register_async_and_extra_io) run exactly the same code.
     const auto io_open = [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
             const std::string path = rt.memory().read_c_string(ctx.gpr[4]);
-            const auto native = rt.translate_path(path);
+            const auto native = translate_guest_path(rt, path);
             std::ios::openmode mode = std::ios::binary;
             const std::uint32_t flags = ctx.gpr[5];
             const bool file_object_diag = std::getenv("PSPRECOMP_FILE_OBJECT_DIAG") != nullptr;
