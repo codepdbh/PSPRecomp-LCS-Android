@@ -1,5 +1,6 @@
 #include "vcs_profile.hpp"
 #include "guest_title.hpp"
+#include "host_language.hpp"
 #include "vcs_native_fast_paths.hpp"
 #include "audio_output.hpp"
 #include "display_window.hpp"
@@ -11,6 +12,7 @@
 #include "ge_renderer.hpp"
 #include "ge_gpu_backend.hpp"
 #include "vcs_project2dfx.hpp"
+#include "vcs_game_fs.hpp"
 
 #include "psprecomp/common.hpp"
 #include "psprecomp/deflate.hpp"
@@ -165,8 +167,13 @@ void vcs_raw_deflate_fast(psprecomp::Runtime &runtime, psprecomp::AllegrexContex
         ctx.pc = return_pc;
     }
 }
+struct DirectoryEntry {
+    std::filesystem::path path;
+    bool directory{};
+};
+
 struct DirectoryHandle {
-    std::vector<std::filesystem::directory_entry> entries;
+    std::vector<DirectoryEntry> entries;
     std::size_t index{};
 };
 
@@ -189,12 +196,16 @@ struct VirtualDiscStream {
     std::ifstream input;
     std::uint64_t position{};
     bool position_valid{};
+    // The file inside the mounted disc image, when there is one (vcs_game_fs).
+    bool image_checked{};
+    std::optional<game_fs::Entry> image;
 };
 
 struct FileTable {
     std::int32_t next_fd{3};
     std::uint32_t next_virtual_sector{0x00010000u};
-    std::unordered_map<std::int32_t, std::fstream> files;
+    // Host files, or read-only streams over files of the mounted disc image.
+    std::unordered_map<std::int32_t, std::unique_ptr<std::iostream>> files;
     std::unordered_set<std::int32_t> synthetic_empty_files;
     std::unordered_map<std::int32_t, DirectoryHandle> directories;
     std::unordered_map<std::int32_t, VirtualDiscHandle> virtual_disc_handles;
@@ -538,7 +549,44 @@ struct ThreadTable {
 
 FileTable file_table;
 
+// Game files come from the mounted disc image when there is one, and from the
+// host file system otherwise (an unpacked PSP_GAME folder, saves, settings).
+bool game_file_exists(const std::filesystem::path &path) {
+    if (game_fs::inside(path)) {
+        const auto entry = game_fs::stat(path);
+        return entry && !entry->directory;
+    }
+    std::error_code error;
+    return std::filesystem::is_regular_file(path, error);
+}
+
+std::unique_ptr<std::iostream> open_game_stream(const std::filesystem::path &path, std::ios::openmode mode) {
+    if (game_fs::inside(path)) {
+        if ((mode & std::ios::out) != 0) return nullptr;  // a disc is read-only
+        const auto entry = game_fs::stat(path);
+        return entry ? game_fs::open_stream(*entry) : nullptr;
+    }
+    auto stream = std::make_unique<std::fstream>(path, mode);
+    if (!*stream) return nullptr;
+    return stream;
+}
+
+// The first bytes of a game file; returns how many were read.
+std::size_t read_game_prefix(const std::filesystem::path &path, std::span<std::uint8_t> output) {
+    if (game_fs::inside(path)) {
+        const auto entry = game_fs::stat(path);
+        return entry ? game_fs::read(*entry, 0u, output) : 0u;
+    }
+    std::ifstream input(path, std::ios::binary);
+    if (!input) return 0u;
+    input.read(reinterpret_cast<char *>(output.data()), static_cast<std::streamsize>(output.size()));
+    return static_cast<std::size_t>(std::max<std::streamsize>(0, input.gcount()));
+}
+
 std::string normalized_native_path(const std::filesystem::path &path) {
+    // Paths inside the disc image exist only there; resolving them on disk
+    // could follow an unrelated folder of the same name.
+    if (game_fs::inside(path)) return path.lexically_normal().generic_string();
     std::error_code error;
     auto normalized = std::filesystem::weakly_canonical(path, error);
     if (error) normalized = std::filesystem::absolute(path, error);
@@ -548,7 +596,7 @@ std::string normalized_native_path(const std::filesystem::path &path) {
 
 const VirtualDiscFile *register_virtual_disc_file(const std::filesystem::path &path) {
     std::error_code error;
-    if (!std::filesystem::is_regular_file(path, error) || error) return nullptr;
+    if (!game_file_exists(path)) return nullptr;
 
     const std::string key = normalized_native_path(path);
     if (const auto found = file_table.virtual_files_by_path.find(key);
@@ -556,8 +604,13 @@ const VirtualDiscFile *register_virtual_disc_file(const std::filesystem::path &p
         return &found->second;
     }
 
-    const std::uint64_t size = std::filesystem::file_size(path, error);
-    if (error) return nullptr;
+    std::uint64_t size = 0u;
+    if (const auto entry = game_fs::stat(path)) {
+        size = entry->size;
+    } else {
+        size = std::filesystem::file_size(path, error);
+        if (error) return nullptr;
+    }
     const std::uint64_t sector_count = std::max<std::uint64_t>(1u, (size + 2047u) / 2048u);
     if (sector_count > 0xFFFFFFFFull ||
         static_cast<std::uint64_t>(file_table.next_virtual_sector) + sector_count > 0x100000000ull) {
@@ -649,6 +702,21 @@ std::size_t read_virtual_disc(VirtualDiscHandle &handle, std::span<std::uint8_t>
             // ended. The OS page cache can now do useful read-ahead instead of
             // seeing a new open/close lifetime for every PSP read.
             VirtualDiscStream &cached = file_table.virtual_disc_streams[*file_key];
+            if (!cached.image_checked) {
+                cached.image_checked = true;
+                cached.image = game_fs::stat(file->native_path);
+            }
+            if (cached.image) {
+                const std::size_t actual = game_fs::read(*cached.image, file_offset,
+                    std::span<std::uint8_t>(output.data() + written, chunk));
+                written += actual;
+                disc_read_stats.bytes_from_files += actual;
+                if (actual != chunk) {
+                    ++disc_read_stats.short_reads;
+                    break;
+                }
+                continue;
+            }
             if (!cached.input.is_open()) {
                 cached.input.open(file->native_path, std::ios::binary);
                 cached.position = 0u;
@@ -801,10 +869,7 @@ std::filesystem::path identify_pmf_source(std::span<const std::uint8_t> header, 
                        [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
         if (extension != ".PMF") continue;
         std::array<std::uint8_t, 2048> candidate{};
-        std::ifstream input(file.native_path, std::ios::binary);
-        if (!input) continue;
-        input.read(reinterpret_cast<char *>(candidate.data()), static_cast<std::streamsize>(candidate.size()));
-        if (input.gcount() == static_cast<std::streamsize>(candidate.size()) &&
+        if (read_game_prefix(file.native_path, candidate) == candidate.size() &&
             std::equal(candidate.begin(), candidate.end(), header.begin())) return file.native_path;
     }
     return {};
@@ -889,10 +954,7 @@ std::filesystem::path identify_atrac_source(std::span<const std::uint8_t> header
                        [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
         if (extension != ".AT3" && extension != ".AA3" && extension != ".OMA") continue;
         std::vector<std::uint8_t> candidate(compare_size);
-        std::ifstream input(file.native_path, std::ios::binary);
-        if (!input) continue;
-        input.read(reinterpret_cast<char *>(candidate.data()), static_cast<std::streamsize>(candidate.size()));
-        if (input.gcount() == static_cast<std::streamsize>(candidate.size()) &&
+        if (read_game_prefix(file.native_path, candidate) == candidate.size() &&
             std::equal(candidate.begin(), candidate.end(), header.begin())) return file.native_path;
     }
     return {};
@@ -2249,6 +2311,38 @@ std::filesystem::path savedata_root(const psprecomp::Runtime &runtime) {
     return runtime.game_root() / "PSP" / "SAVEDATA";
 }
 
+// A guest path on the host. The memory stick's save folder, ms0:/PSP/SAVEDATA,
+// is the folder the savedata utility reads and writes (savedata_root), so the
+// game's own listing of it sees the same saves: LCS lists it at boot to find
+// and load the newest one, and starts a new game when it finds none.
+std::filesystem::path translate_guest_path(const psprecomp::Runtime &runtime, const std::string &psp_path) {
+    const auto colon = psp_path.find(':');
+    if (colon != std::string::npos) {
+        std::string device = psp_path.substr(0u, colon);
+        std::transform(device.begin(), device.end(), device.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (device == "ms0" || device == "fatms0") {
+            std::string rest = psp_path.substr(colon + 1u);
+            std::replace(rest.begin(), rest.end(), '\\', '/');
+            while (!rest.empty() && rest.front() == '/') rest.erase(rest.begin());
+            std::string upper = rest;
+            std::transform(upper.begin(), upper.end(), upper.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            constexpr std::string_view kSaveFolder = "PSP/SAVEDATA";
+            if (upper.starts_with(kSaveFolder) &&
+                (upper.size() == kSaveFolder.size() || upper[kSaveFolder.size()] == '/')) {
+                std::filesystem::path native = savedata_root(runtime);
+                for (const auto &part : std::filesystem::path(rest.substr(kSaveFolder.size()))) {
+                    if (part == "..") throw psprecomp::Error("Rejected PSP path traversal: " + psp_path);
+                    if (part != "." && part != "/" && !part.empty()) native /= part;
+                }
+                return native;
+            }
+        }
+    }
+    return runtime.translate_path(psp_path);
+}
+
 std::filesystem::path savedata_directory(const psprecomp::Runtime &runtime, std::uint32_t parameter_address) {
     const std::string game = safe_savedata_component(read_fixed_string(
         runtime.memory(), parameter_address + kSavedataGameNameOffset, 13u));
@@ -2324,6 +2418,10 @@ std::uint32_t save_savedata_file(psprecomp::Runtime &runtime, std::uint32_t para
             return 0x80110385u;
         }
     }
+    // Rewriting files in place leaves the folder's time alone, but the game
+    // picks the save to load at boot by that time: mark the folder as saved now.
+    std::error_code touch_error;
+    std::filesystem::last_write_time(path.parent_path(), std::filesystem::file_time_type::clock::now(), touch_error);
     return 0u;
 }
 
@@ -2694,7 +2792,7 @@ void vcs_load_codec_modules(psprecomp::Runtime &runtime, psprecomp::AllegrexCont
             return static_cast<char>(std::toupper(c));
         });
         const auto native = runtime.translate_path(guest_path);
-        if (!std::filesystem::is_regular_file(native)) {
+        if (!game_file_exists(native)) {
             runtime.stop("Required PSP module is missing: " + guest_path + " -> " + native.string());
             return;
         }
@@ -4461,6 +4559,15 @@ void note_frame_perf(std::chrono::nanoseconds work) {
         window.worst_ge_us / 1000.0, window.worst_io_us / 1000.0, window.worst_present_us / 1000.0,
         window.over_budget, window.hitches,
         static_cast<unsigned long long>(uploads - window.texture_uploads_start));
+    if (game_fs::mounted()) {
+        // Reads from the disc image: on an SD card, the slowest one is the
+        // stall a stutter would come from.
+        const game_fs::ReadStats disc = game_fs::take_read_stats();
+        __android_log_print(ANDROID_LOG_INFO, "VCSPerf",
+            "disc image: reads=%llu bytes=%llu time=%.1fms slowest=%.2fms",
+            static_cast<unsigned long long>(disc.reads), static_cast<unsigned long long>(disc.bytes),
+            disc.total_ns / 1e6, disc.max_ns / 1e6);
+    }
     window = FramePerfWindow{};
     window.started = true;
     window.texture_uploads_start = uploads;
@@ -5831,9 +5938,9 @@ void io_open_files(StateArchive &ar) {
         for (auto &[fd, stream] : file_table.files) {
             const auto origin = file_table.file_origins.find(fd);
             if (origin == file_table.file_origins.end()) continue;
-            stream.clear();
-            std::streamoff position = stream.tellg();
-            if (position < 0) position = stream.tellp();
+            stream->clear();
+            std::streamoff position = stream->tellg();
+            if (position < 0) position = stream->tellp();
             open.push_back({fd, origin->second.path,
                             static_cast<std::uint32_t>(origin->second.mode),
                             static_cast<std::int64_t>(std::max<std::streamoff>(0, position))});
@@ -5852,16 +5959,42 @@ void io_open_files(StateArchive &ar) {
         // A write-only reopen would truncate what the game wrote before the
         // snapshot; opening for update keeps it.
         const auto reopen_mode = (mode & std::ios::out) != 0 ? (mode | std::ios::in) : mode;
-        std::fstream stream(file.path, reopen_mode);
+        // A state saved from another copy of the game (the unpacked folder of
+        // an older version) points into it: game files come from this run's --
+        // always when they are read from the disc image.
+        std::filesystem::path path = file.path;
+        if (!game_fs::inside(path) && (game_fs::mounted() || !std::filesystem::exists(path)))
+            path = game_fs::remap_to_game_root(path);
+        auto stream = open_game_stream(path, reopen_mode);
         if (!stream) {
-            state_log(true, "no se pudo reabrir " + file.path.string());
+            state_log(true, "no se pudo reabrir " + path.string());
             continue;
         }
-        stream.seekg(file.position);
-        stream.seekp(file.position);
+        stream->seekg(file.position);
+        if ((reopen_mode & std::ios::out) != 0) stream->seekp(file.position);
         file_table.files.emplace(file.fd, std::move(stream));
-        file_table.file_origins[file.fd] = {file.path, mode};
+        file_table.file_origins[file.fd] = {path, mode};
     }
+}
+
+// A state saved from another copy of the game (an unpacked folder, an older
+// install) names its files there: point them at this run's copy, keeping the
+// sector numbers the game already holds.
+void remap_virtual_disc_files() {
+    std::unordered_map<std::string, VirtualDiscFile> files;
+    std::map<std::uint32_t, std::string> by_sector;
+    for (auto &[key, file] : file_table.virtual_files_by_path) {
+        VirtualDiscFile moved = file;
+        std::error_code error;
+        if (!game_fs::inside(moved.native_path) &&
+            (game_fs::mounted() || !std::filesystem::exists(moved.native_path, error)))
+            moved.native_path = game_fs::remap_to_game_root(moved.native_path);
+        const std::string new_key = normalized_native_path(moved.native_path);
+        by_sector[moved.start_sector] = new_key;
+        files.emplace(new_key, std::move(moved));
+    }
+    file_table.virtual_files_by_path = std::move(files);
+    file_table.virtual_path_by_sector = std::move(by_sector);
 }
 
 void io_machine(StateArchive &ar, psprecomp::AllegrexContext &ctx) {
@@ -5869,6 +6002,7 @@ void io_machine(StateArchive &ar, psprecomp::AllegrexContext &ctx) {
     io_all(ar, file_table.next_fd, file_table.next_virtual_sector,
            file_table.synthetic_empty_files, file_table.virtual_disc_handles,
            file_table.virtual_files_by_path, file_table.virtual_path_by_sector);
+    if (!ar.saving) remap_virtual_disc_files();
     io_open_files(ar);
     io_all(ar, movie_output_buffers, thread_table, partition_table, callback_table,
            semaphore_table, event_flag_table, timed_kernel_waits, fixed_pool_table,
@@ -5996,6 +6130,29 @@ struct SaveStateMailbox {
 };
 SaveStateMailbox save_state_mailbox;
 
+// Pause while the app is in the background. Held at the same vblank point as
+// save states, so every guest thread is parked; on resume the frame limiter and
+// the audio device start over, as after loading a state, instead of racing to
+// catch up with the time spent paused.
+struct PauseGate {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::atomic_bool paused{};
+};
+PauseGate pause_gate;
+
+void service_pause_request(psprecomp::Runtime &rt) {
+    if (!pause_gate.paused.load(std::memory_order_acquire)) return;
+    audio_output_shutdown();
+    {
+        std::unique_lock lock(pause_gate.mutex);
+        pause_gate.changed.wait(lock, [&] {
+            return !pause_gate.paused.load(std::memory_order_relaxed) || rt.stopped();
+        });
+    }
+    frame_limiter_resync.store(true, std::memory_order_relaxed);
+}
+
 // Called by the vblank HLE after its thread switch: the one safe point.
 void service_save_state_request(psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
     if (!save_state_mailbox.pending.load(std::memory_order_acquire)) return;
@@ -6017,9 +6174,12 @@ void service_save_state_request(psprecomp::Runtime &rt, psprecomp::AllegrexConte
         if (save) save_machine_state(rt, ctx, file);
         else load_machine_state(rt, ctx, file);
         ok = true;
-        message = save ? "Estado guardado" : "Estado cargado";
+        message = save ? host_text("Estado guardado", "State saved")
+                       : host_text("Estado cargado", "State loaded");
     } catch (const std::exception &error) {
-        message = std::string(save ? "No se pudo guardar: " : "No se pudo cargar: ") + error.what();
+        message = std::string(save ? host_text("No se pudo guardar: ", "Could not save: ")
+                                   : host_text("No se pudo cargar: ", "Could not load: ")) +
+                  error.what();
     }
     state_log(!ok, message + " " + file.string() + " (" + std::to_string(
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -6036,10 +6196,18 @@ void service_save_state_request(psprecomp::Runtime &rt, psprecomp::AllegrexConte
 }
 } // namespace
 
+void set_game_paused(bool paused) {
+    {
+        std::lock_guard lock(pause_gate.mutex);
+        pause_gate.paused.store(paused, std::memory_order_release);
+    }
+    pause_gate.changed.notify_all();
+}
+
 bool save_state_request(bool save, const std::filesystem::path &file, std::string &message) {
     std::unique_lock lock(save_state_mailbox.mutex);
     if (save_state_mailbox.pending.load(std::memory_order_relaxed)) {
-        message = "Ya hay una operación de estado en curso";
+        message = host_text("Ya hay una operación de estado en curso", "A state operation is already in progress");
         return false;
     }
     const std::uint64_t serial = ++save_state_mailbox.serial;
@@ -6054,7 +6222,7 @@ bool save_state_request(bool save, const std::filesystem::path &file, std::strin
     if (!save_state_mailbox.done.wait_for(lock, std::chrono::seconds(4), finished)) {
         if (!save_state_mailbox.taken) {
             save_state_mailbox.pending.store(false, std::memory_order_release);
-            message = "El juego no está en marcha";
+            message = host_text("El juego no está en marcha", "The game is not running");
             return false;
         }
         save_state_mailbox.done.wait(lock, finished);
@@ -6169,16 +6337,16 @@ void register_async_and_extra_io(psprecomp::Runtime &runtime, Open io_open, Read
             if (size != 0u)
                 rt.memory().copy_out(data, std::span<std::uint8_t>(
                     reinterpret_cast<std::uint8_t *>(bytes.data()), bytes.size()));
-            file->second.clear();
-            file->second.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-            file->second.flush();
-            ctx.set_gpr(2, file->second ? size : kErrorBadFile);
+            file->second->clear();
+            file->second->write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+            file->second->flush();
+            ctx.set_gpr(2, *file->second ? size : kErrorBadFile);
         });
     // sceIoMkdir(path, mode)
     runtime.register_hle("IoFileMgrForUser", 0x06A70004u,
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
             std::error_code error;
-            const auto native = rt.translate_path(rt.memory().read_c_string(ctx.gpr[4]));
+            const auto native = translate_guest_path(rt, rt.memory().read_c_string(ctx.gpr[4]));
             const bool existed = std::filesystem::is_directory(native, error);
             std::filesystem::create_directories(native, error);
             ctx.set_gpr(2, existed ? 0x80010011u : (error ? 0x80010002u : 0u));
@@ -6187,8 +6355,8 @@ void register_async_and_extra_io(psprecomp::Runtime &runtime, Open io_open, Read
     runtime.register_hle("IoFileMgrForUser", 0x779103A0u,
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
             std::error_code error;
-            std::filesystem::rename(rt.translate_path(rt.memory().read_c_string(ctx.gpr[4])),
-                                    rt.translate_path(rt.memory().read_c_string(ctx.gpr[5])), error);
+            std::filesystem::rename(translate_guest_path(rt, rt.memory().read_c_string(ctx.gpr[4])),
+                                    translate_guest_path(rt, rt.memory().read_c_string(ctx.gpr[5])), error);
             ctx.set_gpr(2, error ? 0x80010002u : 0u);
         });
 }
@@ -6560,6 +6728,11 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             std::uint32_t stack_top = 0u;
             if (!allocate_thread_stack(stack_size, stack_bottom, stack_top) ||
                 !rt.memory().contains(stack_bottom, stack_size)) {
+#if defined(__ANDROID__)
+                __android_log_print(ANDROID_LOG_WARN, "VCSBoot",
+                    "thread create failed: no stack space for %s (0x%x bytes, %zu threads)",
+                    name.c_str(), stack_size, thread_table.threads.size());
+#endif
                 ctx.set_gpr(2, 0x80020190u);
                 return;
             }
@@ -6684,9 +6857,23 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             }
         });
 
+    // sceKernelExitDeleteThread: exit, then delete. Unlike a plain exit, the
+    // thread does not stay dormant waiting for sceKernelDeleteThread, so its
+    // stack goes back to the pool. LCS's sound loader runs one short thread
+    // per load and ends it this way; keeping those stacks exhausted the stack
+    // space after a few dozen loads, the next loader could not be created
+    // (NO_MEMORY), and the first mission waited forever for its dialogue.
     runtime.register_hle("ThreadManForUser", 0x809CE29Bu,
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
+            const std::int32_t uid = thread_table.current_uid;
             complete_current_thread(rt, ctx);
+            const auto found = thread_table.threads.find(uid);
+            if (found == thread_table.threads.end() || uid == thread_table.current_uid ||
+                found->second.state != ThreadState::Completed)
+                return;
+            remove_thread_from_wait_queues(uid);
+            release_thread_stack(found->second);
+            thread_table.threads.erase(found);
         });
 
     runtime.register_hle("ThreadManForUser", 0x383F7BCCu,
@@ -8304,7 +8491,16 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             holding_gpu_frame = false;
         }
         bool presented_gpu_frame = false;
-        if (ge_gpu_backend_presents_directly()) {
+#if defined(__ANDROID__)
+        // The Vulkan swapchain shows GPU frames as they finish; while it holds
+        // none (menus, loading screens) the software frame below goes through
+        // the same swapchain (display_window_android), so it must still run.
+        const bool gpu_presented_directly = ge_gpu_backend_presents_directly() &&
+            (gpu_frame_ready || holding_gpu_frame);
+#else
+        const bool gpu_presented_directly = ge_gpu_backend_presents_directly();
+#endif
+        if (gpu_presented_directly) {
             // The backend blitted straight into the swapchain. Dropped vblanks
             // simply leave the previous image on screen, which is the hold
             // behaviour for free, and mixing a GDI blit into the same window
@@ -8331,7 +8527,7 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             ++software_presents;
             if (gpu_has_presented) ++software_presents_after_gpu;
             display_window_present(rt.memory(), displayed);
-        } else if (ge_gpu_backend_presents_directly()) {
+        } else if (gpu_presented_directly) {
             gpu_has_presented = true;
             ++swapchain_presents;
         }
@@ -8393,6 +8589,7 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
                                                       psprecomp::AllegrexContext &ctx) {
         wait_vblank(rt, ctx);
         if (!rt.stopped()) service_save_state_request(rt, ctx);
+        if (!rt.stopped()) service_pause_request(rt);
     };
     runtime.register_hle("sceDisplay", 0x36CDFADEu, wait_vblank_with_save_states);
     runtime.register_hle("sceDisplay", 0x8EB9EC49u, wait_vblank_with_save_states);
@@ -8419,6 +8616,14 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             }
             savedata_utility = SavedataUtilityState{UtilityStatus::Init, parameter, false};
             rt.memory().store32(parameter + kUtilityCommonResultOffset, 0u);
+#if defined(__ANDROID__)
+            __android_log_print(ANDROID_LOG_INFO, "VCSSave", "init mode=%u game=%s save=%s file=%s size=0x%X",
+                rt.memory().load32(parameter + kSavedataModeOffset),
+                read_fixed_string(rt.memory(), parameter + kSavedataGameNameOffset, 13u).c_str(),
+                read_fixed_string(rt.memory(), parameter + kSavedataSaveNameOffset, 20u).c_str(),
+                read_fixed_string(rt.memory(), parameter + kSavedataFileNameOffset, 13u).c_str(),
+                declared_size);
+#endif
             if (std::getenv("PSPRECOMP_TRACE") != nullptr) {
                 std::cerr << "[hle] savedata init mode=" << rt.memory().load32(parameter + kSavedataModeOffset)
                           << " game=" << read_fixed_string(rt.memory(), parameter + kSavedataGameNameOffset, 13u)
@@ -8441,6 +8646,9 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
                 rt.memory().store32(savedata_utility.parameter_address + kUtilityCommonResultOffset, result);
                 savedata_utility.operation_complete = true;
                 savedata_utility.status = UtilityStatus::Quit;
+#if defined(__ANDROID__)
+                __android_log_print(ANDROID_LOG_INFO, "VCSSave", "result=0x%08X", result);
+#endif
                 if (std::getenv("PSPRECOMP_TRACE") != nullptr) {
                     std::cerr << "[hle] savedata operation result=0x" << std::hex << std::uppercase << result
                               << std::nouppercase << std::dec << "\n";
@@ -10093,15 +10301,26 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
     runtime.register_hle("IoFileMgrForUser", 0xB29DDF9Cu,
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
             try {
-                const auto native = rt.translate_path(rt.memory().read_c_string(ctx.gpr[4]));
-                if (!std::filesystem::is_directory(native)) {
-                    ctx.set_gpr(2, 0x80010002u);
-                    return;
-                }
+                const auto native = translate_guest_path(rt, rt.memory().read_c_string(ctx.gpr[4]));
                 DirectoryHandle handle;
-                for (const auto &entry : std::filesystem::directory_iterator(native)) handle.entries.push_back(entry);
+                if (game_fs::inside(native)) {
+                    std::vector<game_fs::Entry> listing;
+                    if (!game_fs::list(native, listing)) {
+                        ctx.set_gpr(2, 0x80010002u);
+                        return;
+                    }
+                    for (const auto &entry : listing)
+                        handle.entries.push_back({native / entry.name, entry.directory});
+                } else {
+                    if (!std::filesystem::is_directory(native)) {
+                        ctx.set_gpr(2, 0x80010002u);
+                        return;
+                    }
+                    for (const auto &entry : std::filesystem::directory_iterator(native))
+                        handle.entries.push_back({entry.path(), entry.is_directory()});
+                }
                 std::sort(handle.entries.begin(), handle.entries.end(), [](const auto &a, const auto &b) {
-                    return a.path().filename().string() < b.path().filename().string();
+                    return a.path.filename().string() < b.path.filename().string();
                 });
                 const auto fd = file_table.next_fd++;
                 file_table.directories.emplace(fd, std::move(handle));
@@ -10125,22 +10344,22 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             }
             const auto &entry = it->second.entries[it->second.index++];
             rt.memory().zero(dirent, 0x160u);
-            const bool is_directory = entry.is_directory();
+            const bool is_directory = entry.directory;
             const std::uint32_t mode = is_directory ? 0x1000u : 0x2000u;
             rt.memory().store32(dirent, mode);
             if (!is_directory) {
-                if (const auto *disc_file = register_virtual_disc_file(entry.path())) {
+                if (const auto *disc_file = register_virtual_disc_file(entry.path)) {
                     rt.memory().store32(dirent + 8u, static_cast<std::uint32_t>(disc_file->size));
                     rt.memory().store32(dirent + 12u, static_cast<std::uint32_t>(disc_file->size >> 32u));
                     rt.memory().store32(dirent + 0x40u, disc_file->start_sector);
                     if (std::getenv("PSPRECOMP_IO_DIAG") != nullptr) {
-                        std::cerr << "[io] sceIoDread file=\"" << entry.path().filename().string()
+                        std::cerr << "[io] sceIoDread file=\"" << entry.path.filename().string()
                                   << "\" sector=" << disc_file->start_sector
                                   << " size=" << disc_file->size << "\n";
                     }
                 }
             }
-            const std::string name = entry.path().filename().string();
+            const std::string name = entry.path.filename().string();
             std::vector<std::uint8_t> bytes(name.begin(), name.end());
             bytes.push_back(0u);
             if (bytes.size() > 256u) bytes.resize(256u);
@@ -10302,9 +10521,13 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
                 return;
             }
             std::error_code error;
-            const auto native = rt.translate_path(path);
-            const bool directory = std::filesystem::is_directory(native, error);
-            const bool regular = std::filesystem::is_regular_file(native, error);
+            const auto native = translate_guest_path(rt, path);
+            const auto image_entry = game_fs::stat(native);
+            const bool in_image = game_fs::inside(native);
+            const bool directory = in_image ? image_entry && image_entry->directory
+                                            : std::filesystem::is_directory(native, error);
+            const bool regular = in_image ? image_entry && !image_entry->directory
+                                          : std::filesystem::is_regular_file(native, error);
             if (!directory && !regular) {
                 ctx.set_gpr(2, 0x80010002u); // ENOENT
                 return;
@@ -10315,14 +10538,16 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             rt.memory().store32(stat_address + 0x00u, (directory ? 0x1000u : 0x2000u) | 0x01FFu);
             // FIO_SO_IFDIR/FIO_SO_IFREG.
             rt.memory().store32(stat_address + 0x04u, directory ? 0x0010u : 0x0020u);
-            const std::uint64_t size = regular
-                ? static_cast<std::uint64_t>(std::filesystem::file_size(native, error)) : 0u;
+            const std::uint64_t size = !regular ? 0u : in_image ? image_entry->size
+                : static_cast<std::uint64_t>(std::filesystem::file_size(native, error));
             rt.memory().store32(stat_address + 0x08u, static_cast<std::uint32_t>(size));
             rt.memory().store32(stat_address + 0x0Cu, static_cast<std::uint32_t>(size >> 32u));
             // The three ScePspDateTime stamps at 0x10, 0x20 and 0x30. The saved
             // game list shows the modification time, so leaving these zero put
             // every save in the year zero.
-            const auto written = std::filesystem::last_write_time(native, error);
+            // A disc's files have no host timestamp; they read as written now.
+            const auto written = in_image ? std::filesystem::file_time_type::clock::now()
+                                          : std::filesystem::last_write_time(native, error);
             // clock_cast is not implemented by every C++20 standard library
             // shipped with Android NDKs. Convert using the offset between the
             // two clocks; this works on libc++ and keeps save times usable.
@@ -10352,7 +10577,7 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
     // uses (register_async_and_extra_io) run exactly the same code.
     const auto io_open = [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
             const std::string path = rt.memory().read_c_string(ctx.gpr[4]);
-            const auto native = rt.translate_path(path);
+            const auto native = translate_guest_path(rt, path);
             std::ios::openmode mode = std::ios::binary;
             const std::uint32_t flags = ctx.gpr[5];
             const bool file_object_diag = std::getenv("PSPRECOMP_FILE_OBJECT_DIAG") != nullptr;
@@ -10382,7 +10607,7 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
                     if (parsed) {
                         if (const auto *disc_file = find_virtual_disc_file(
                                 static_cast<std::uint32_t>(raw_lbn), raw_size)) {
-                            std::fstream stream(disc_file->native_path, std::ios::binary | std::ios::in);
+                            auto stream = open_game_stream(disc_file->native_path, std::ios::binary | std::ios::in);
                             if (stream) {
                                 const auto fd = file_table.next_fd++;
                                 file_table.files.emplace(fd, std::move(stream));
@@ -10419,7 +10644,7 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             }
             if ((flags & 0x0001u) != 0u) mode |= std::ios::in;
             if ((flags & 0x0002u) != 0u) mode |= std::ios::out;
-            std::fstream stream(native, mode);
+            auto stream = open_game_stream(native, mode);
             if (!stream) {
                 if (std::getenv("PSPRECOMP_IO_DIAG") != nullptr) {
                     static std::unordered_set<std::string> reported_paths;
@@ -10491,14 +10716,14 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             std::ios_base::seekdir direction = std::ios::beg;
             if (whence == 1) direction = std::ios::cur;
             if (whence == 2) direction = std::ios::end;
-            it->second.clear();
-            it->second.seekg(static_cast<std::streamoff>(offset), direction);
-            if (!it->second) {
+            it->second->clear();
+            it->second->seekg(static_cast<std::streamoff>(offset), direction);
+            if (!*it->second) {
                 ctx.set_gpr(2, 0x80010016u);
                 ctx.set_gpr(3, 0xFFFFFFFFu);
                 return;
             }
-            const auto position = static_cast<std::int64_t>(it->second.tellg());
+            const auto position = static_cast<std::int64_t>(it->second->tellg());
             if (position < 0) {
                 ctx.set_gpr(2, 0x80010016u);
                 ctx.set_gpr(3, 0xFFFFFFFFu);
@@ -10543,13 +10768,13 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             std::ios_base::seekdir direction = std::ios::beg;
             if (whence == 1) direction = std::ios::cur;
             if (whence == 2) direction = std::ios::end;
-            it->second.clear();
-            it->second.seekg(static_cast<std::streamoff>(offset), direction);
-            if (!it->second) {
+            it->second->clear();
+            it->second->seekg(static_cast<std::streamoff>(offset), direction);
+            if (!*it->second) {
                 ctx.set_gpr(2, 0x80010016u);
                 return;
             }
-            const auto position = static_cast<std::int64_t>(it->second.tellg());
+            const auto position = static_cast<std::int64_t>(it->second->tellg());
             if (position < 0 || position > 0x7FFFFFFFll) {
                 ctx.set_gpr(2, 0x80010016u);
                 return;
@@ -10662,9 +10887,9 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             const bool time_io = perf_timing_enabled();
             const auto io_entry = time_io ? std::chrono::steady_clock::now()
                                           : std::chrono::steady_clock::time_point{};
-            it->second.read(reinterpret_cast<char *>(guest_destination),
-                            static_cast<std::streamsize>(size));
-            const auto read = static_cast<std::size_t>(it->second.gcount());
+            it->second->read(reinterpret_cast<char *>(guest_destination),
+                             static_cast<std::streamsize>(size));
+            const auto read = static_cast<std::size_t>(it->second->gcount());
             if (time_io) io_host_time_this_vblank += std::chrono::steady_clock::now() - io_entry;
             ctx.set_gpr(2, static_cast<std::uint32_t>(read));
         };

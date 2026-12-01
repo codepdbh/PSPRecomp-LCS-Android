@@ -8,6 +8,10 @@
 #include "psprecomp/common.hpp"
 
 #include <algorithm>
+#include <memory>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <unordered_set>
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -263,6 +267,14 @@ bool parallel_vertex_decode_enabled() noexcept {
     // is established against the last known-good Stage 40 run.
     static const bool enabled = [] {
         const char *text = std::getenv("PSPRECOMP_GE_PARALLEL_VERTEX_DECODE");
+#if defined(__ANDROID__)
+        // On by default on Android: the phone's spare cores take part of the
+        // decode of large draws (lit cars and pedestrians), measured at -3% on
+        // the intro and ~-0.6 ms per vblank when driving on a Snapdragon 865.
+        // The per-draw scratch is bound to the calling thread's buffers once per
+        // draw, so the workers write into the draw's own vectors.
+        if (text == nullptr || *text == '\0') return true;
+#endif
         return text != nullptr && *text != '\0' && std::strcmp(text, "0") != 0 &&
                std::strcmp(text, "false") != 0 && std::strcmp(text, "FALSE") != 0 &&
                std::strcmp(text, "off") != 0 && std::strcmp(text, "OFF") != 0;
@@ -1060,7 +1072,8 @@ GeGpuHardwareTransform build_gpu_hardware_transform(
     return hw;
 }
 
-Vec3 read_vector3(const psprecomp::GuestMemory &memory, std::uint32_t address,
+template <class Memory>
+Vec3 read_vector3(const Memory &memory, std::uint32_t address,
                   std::uint32_t format) {
     switch (format) {
     case 1u:
@@ -1080,7 +1093,8 @@ Vec3 read_vector3(const psprecomp::GuestMemory &memory, std::uint32_t address,
     }
 }
 
-void read_texcoord(const psprecomp::GuestMemory &memory, std::uint32_t address,
+template <class Memory>
+void read_texcoord(const Memory &memory, std::uint32_t address,
                    std::uint32_t format, bool through, float &u, float &v) {
     switch (format) {
     case 0u: u = v = 0.0f; break;
@@ -1101,7 +1115,8 @@ void read_texcoord(const psprecomp::GuestMemory &memory, std::uint32_t address,
     }
 }
 
-Color read_vertex_color(const psprecomp::GuestMemory &memory, std::uint32_t address,
+template <class Memory>
+Color read_vertex_color(const Memory &memory, std::uint32_t address,
                         std::uint32_t format) {
     switch (format) {
     case 4u: return unpack16(memory.aot_load16(address), 0u);
@@ -1136,7 +1151,8 @@ Color material_ambient_color(const std::array<std::uint32_t, 256> &commands) noe
     };
 }
 
-Color morph_color(const psprecomp::GuestMemory &memory, std::uint32_t address,
+template <class Memory>
+Color morph_color(const Memory &memory, std::uint32_t address,
                   const VertexLayout &layout, const GeTransformState &transform,
                   const std::array<std::uint32_t, 256> &commands) {
     if (layout.color_type < 4u) return material_ambient_color(commands);
@@ -1153,7 +1169,8 @@ Color morph_color(const psprecomp::GuestMemory &memory, std::uint32_t address,
     return {clamp_channel(r), clamp_channel(g), clamp_channel(b), clamp_channel(a)};
 }
 
-std::array<float, 12> compute_skin_matrix(const psprecomp::GuestMemory &memory,
+template <class Memory>
+std::array<float, 12> compute_skin_matrix(const Memory &memory,
                                           std::uint32_t address,
                                           const VertexLayout &layout,
                                           const GeTransformState &transform) {
@@ -1191,9 +1208,9 @@ FloatColor to_float_color(Color color) noexcept {
 }
 
 Color from_float_color(FloatColor color) noexcept {
-    auto channel = [](float value) {
-        return static_cast<std::uint8_t>(std::clamp(std::lround(value * 255.0f), 0l, 255l));
-    };
+    // round_clamp_to_byte is clamp(lround(x), 0, 255) without the libm call in
+    // the common case; this runs four times for every CPU-lit vertex.
+    auto channel = [](float value) { return round_clamp_to_byte(value * 255.0f); };
     return {channel(color.r), channel(color.g), channel(color.b), channel(color.a)};
 }
 
@@ -1658,8 +1675,9 @@ bool decode_vertex_optimized(const psprecomp::GuestMemory &memory, std::uint32_t
 }
 
 
+template <class Memory>
 bool decode_model_vertex_0115_for_gpu_fast(
-    const psprecomp::GuestMemory &memory, std::uint32_t address,
+    const Memory &memory, std::uint32_t address,
     const VertexLayout &layout, const GeTransformState &transform,
     const std::array<std::uint32_t, 256> &commands,
     bool lighting_enabled, const PreparedLighting *prepared_lighting,
@@ -1730,7 +1748,8 @@ bool decode_model_vertex_0115_for_gpu_fast(
     return true;
 }
 
-bool decode_model_vertex_for_gpu(const psprecomp::GuestMemory &memory,
+template <class Memory>
+bool decode_model_vertex_for_gpu(const Memory &memory,
                                  std::uint32_t address,
                                  const VertexLayout &layout,
                                  const GeTransformState &transform,
@@ -2404,6 +2423,20 @@ Color lerp_color(Color a, Color b, float t) noexcept {
     const __m128i packed8 = _mm_packus_epi16(packed16, _mm_setzero_si128());
     const std::uint32_t packed = static_cast<std::uint32_t>(_mm_cvtsi128_si32(packed8));
     return std::bit_cast<Color>(packed);
+#elif defined(__aarch64__)
+    // The same computation as the SSE path above on NEON: lerp, add 0.5,
+    // truncate (lroundf for these non-negative values), saturate to bytes.
+    // Scalar, it was four separately rounded and clamped channels per call,
+    // twelve per bilinear sample.
+    const float32x4_t av = {static_cast<float>(a.r), static_cast<float>(a.g),
+                            static_cast<float>(a.b), static_cast<float>(a.a)};
+    const float32x4_t bv = {static_cast<float>(b.r), static_cast<float>(b.g),
+                            static_cast<float>(b.b), static_cast<float>(b.a)};
+    const float32x4_t result = vaddq_f32(av, vmulq_f32(vsubq_f32(bv, av), vdupq_n_f32(t)));
+    const uint32x4_t rounded = vcvtq_u32_f32(vaddq_f32(result, vdupq_n_f32(0.5f)));
+    const uint16x4_t narrow16 = vqmovn_u32(rounded);
+    const uint8x8_t narrow8 = vqmovn_u16(vcombine_u16(narrow16, narrow16));
+    return std::bit_cast<Color>(vget_lane_u32(vreinterpret_u32_u8(narrow8), 0));
 #else
     auto channel = [t](std::uint8_t x, std::uint8_t y) {
         return round_clamp_to_byte(static_cast<float>(x) + (static_cast<float>(y) - x) * t);
@@ -3915,7 +3948,8 @@ void rasterize_line(psprecomp::GuestMemory &memory,
     }
 }
 
-std::uint32_t read_index(const psprecomp::GuestMemory &memory, std::uint32_t base,
+template <class Memory>
+std::uint32_t read_index(const Memory &memory, std::uint32_t base,
                          std::uint32_t index_type, std::uint32_t element) {
     switch (index_type) {
     case 1u: return memory.aot_load8(base + element);
@@ -3928,8 +3962,9 @@ std::uint32_t read_index(const psprecomp::GuestMemory &memory, std::uint32_t bas
 // Stage 42: GE index streams are contiguous by definition. Resolve guest RAM
 // once per draw instead of canonicalizing and bounds-checking every 8/16/32-bit
 // index. Manual little-endian assembly is alignment-safe and matches PSP RAM.
+template <class Memory = psprecomp::GuestMemory>
 struct IndexStreamReader {
-    const psprecomp::GuestMemory *memory{};
+    const Memory *memory{};
     const std::uint8_t *raw{};
     std::uint32_t base{};
     std::uint32_t type{};
@@ -3951,7 +3986,8 @@ struct IndexStreamReader {
     }
 };
 
-IndexStreamReader make_index_reader(const psprecomp::GuestMemory &memory,
+template <class Memory>
+IndexStreamReader<Memory> make_index_reader(const Memory &memory,
                                     std::uint32_t base, std::uint32_t index_type,
                                     std::uint32_t count) noexcept {
     std::size_t bytes = 0u;
@@ -3960,8 +3996,8 @@ IndexStreamReader make_index_reader(const psprecomp::GuestMemory &memory,
         if (count <= std::numeric_limits<std::size_t>::max() / width)
             bytes = static_cast<std::size_t>(count) * width;
     }
-    return IndexStreamReader{&memory, bytes != 0u ? memory.raw_pointer(base, bytes) : nullptr,
-                             base, index_type};
+    return IndexStreamReader<Memory>{&memory, bytes != 0u ? memory.raw_pointer(base, bytes) : nullptr,
+                                     base, index_type};
 }
 
 std::uint32_t index_size(std::uint32_t index_type) noexcept {
@@ -4000,7 +4036,7 @@ bool test_ge_bounding_box(const psprecomp::GuestMemory &memory,
     all_outside.fill(true);
 
     bool through_visible = false;
-    const IndexStreamReader bbox_indices =
+    const auto bbox_indices =
         make_index_reader(memory, index_address, layout.index_type, count);
     for (std::uint32_t element = 0u; element < count; ++element) {
         const std::uint32_t index = bbox_indices(element);
@@ -4038,6 +4074,671 @@ bool test_ge_bounding_box(const psprecomp::GuestMemory &memory,
     }
     return true;
 }
+
+// Inputs of one hardware-transformed draw, captured on the game thread, so its
+// decode can run there or later on the backend's decode thread (deferred).
+struct HardwareDrawInputs {
+    std::array<std::uint32_t, 256> commands{};
+    GeTransformState transform{};
+    VertexLayout layout{};
+    PreparedLighting prepared_lighting{};
+    GeGpuDrawDescriptor gpu_draw{};
+#if defined(__ANDROID__)
+    GeGpuTextureResolution texture{};
+#endif
+    bool sampled_texture_ready{};
+    bool hw_lighting_on_cpu{};
+    bool allow_parallel{true};
+    std::uint32_t uv_generation{};
+    std::uint32_t primitive{};
+    std::uint32_t count{};
+    std::uint32_t vertex_address{};
+    std::uint32_t index_address{};
+    std::uint32_t isize{};
+    std::uint32_t logical_primitive_count{};
+};
+
+void accumulate_hardware_draw(const GeGpuDrawDescriptor &draw, const GeGpuHardwareTransform &hw,
+                              std::span<const GeGpuVertex> vertices,
+                              std::span<const std::uint32_t> indices,
+                              const HardwareDrawInputs &in) noexcept {
+#if defined(__ANDROID__)
+    ge_gpu_backend_accumulate_hardware_triangles_resolved(draw, hw, vertices, indices, in.texture);
+#else
+    (void)in;
+    ge_gpu_backend_accumulate_hardware_triangles(draw, hw, vertices, indices);
+#endif
+}
+
+// The hardware-transform frontend after its game-thread setup: index stream,
+// vertex decode (CPU lighting/skinning), finalization and accumulation. Memory
+// is GuestMemory inline, or SnapshotMemory over a copy of this draw's vertex
+// and index bytes when it runs on the decode thread. The caller advances the
+// GE stream pointers.
+template <class Memory>
+bool run_hardware_draw(const Memory &memory, const HardwareDrawInputs &in,
+                       GeRenderStats &stats, bool collect_diagnostic_stats, std::string &error) {
+    const std::array<std::uint32_t, 256> &commands = in.commands;
+    const GeTransformState &transform = in.transform;
+    const VertexLayout &layout = in.layout;
+    const PreparedLighting &prepared_lighting = in.prepared_lighting;
+    const GeGpuDrawDescriptor &gpu_draw = in.gpu_draw;
+    const bool hw_lighting_on_cpu = in.hw_lighting_on_cpu;
+    const std::uint32_t uv_generation = in.uv_generation;
+    const std::uint32_t primitive = in.primitive;
+    const std::uint32_t count = in.count;
+    const std::uint32_t vertex_address = in.vertex_address;
+    const std::uint32_t index_address = in.index_address;
+    const std::uint32_t isize = in.isize;
+    const std::uint32_t logical_primitive_count = in.logical_primitive_count;
+    // Per-thread scratch, bound to plain references once per draw. Naming a
+    // thread_local directly inside the per-vertex lambdas below cost a TLS
+    // lookup on every access: on Android (minSdk < 29, emulated TLS) that
+    // is __emutls_get_address + pthread_getspecific, ~6% of the GE thread.
+    struct DrawScratch {
+        std::vector<std::uint32_t> occurrence_indices;
+        std::vector<std::uint32_t> unique_indices;
+        std::vector<std::uint32_t> occurrence_remap;
+        std::vector<GeGpuVertex> decoded_vertices;
+        std::vector<GeGpuVertex> submitted_vertices;
+        std::vector<std::uint32_t> triangle_indices;
+    };
+    static thread_local DrawScratch draw_scratch;
+    DrawScratch &scratch = draw_scratch;
+    std::vector<std::uint32_t> &occurrence_indices = scratch.occurrence_indices;
+    std::vector<std::uint32_t> &unique_indices = scratch.unique_indices;
+    std::vector<std::uint32_t> &occurrence_remap = scratch.occurrence_remap;
+    std::vector<GeGpuVertex> &decoded_vertices = scratch.decoded_vertices;
+    std::vector<GeGpuVertex> &submitted_vertices = scratch.submitted_vertices;
+    std::vector<std::uint32_t> &triangle_indices = scratch.triangle_indices;
+    occurrence_indices.clear();
+    unique_indices.clear();
+    occurrence_remap.clear();
+    // decoded_vertices is not cleared: it only ever grows, and `decoded`
+    // below views the first decode_count entries. Clearing and resizing it
+    // value-initialized every 60-byte vertex of every draw before the
+    // decoder overwrote it.
+    submitted_vertices.clear();
+    triangle_indices.clear();
+
+    // Common VCS meshes are either non-indexed or index a compact contiguous
+    // vertex range.  Do not manufacture 0..N identity vectors (nor a second
+    // remap vector) for those cases.  Sparse streams keep the conservative
+    // sorted-unique fallback.
+    const bool indexed = isize != 0u;
+    bool contiguous_decode = !indexed;
+    bool sequential_index_stream = indexed;
+    std::uint32_t first_index_value = 0u;
+    std::uint32_t contiguous_first = 0u;
+    std::uint32_t contiguous_count = indexed ? 0u : count;
+
+    {
+    PhaseTimer vertex_timer(g_ge_vertex_decode_ns);
+    if (indexed) {
+        occurrence_indices.reserve(count);
+        const auto draw_indices =
+            make_index_reader(memory, index_address, layout.index_type, count);
+        std::uint32_t lower = std::numeric_limits<std::uint32_t>::max();
+        std::uint32_t upper = 0u;
+        for (std::uint32_t i = 0u; i < count; ++i) {
+            const std::uint32_t index = draw_indices(i);
+            occurrence_indices.push_back(index);
+            if (i == 0u) {
+                first_index_value = index;
+            } else if (index != first_index_value + i) {
+                sequential_index_stream = false;
+            }
+            lower = std::min(lower, index);
+            upper = std::max(upper, index);
+        }
+        const std::uint64_t range64 = count == 0u ? 0u
+            : static_cast<std::uint64_t>(upper) - lower + 1u;
+        const bool compact_range = range64 != 0u && range64 <= 65536u &&
+            range64 <= std::max<std::uint64_t>(64u, static_cast<std::uint64_t>(count) * 2u);
+        if (compact_range) {
+            contiguous_decode = true;
+            contiguous_first = lower;
+            contiguous_count = static_cast<std::uint32_t>(range64);
+        } else {
+            unique_indices = occurrence_indices;
+            std::sort(unique_indices.begin(), unique_indices.end());
+            unique_indices.erase(std::unique(unique_indices.begin(), unique_indices.end()),
+                                 unique_indices.end());
+            occurrence_remap.reserve(count);
+            for (std::uint32_t index : occurrence_indices) {
+                const auto found = std::lower_bound(unique_indices.begin(), unique_indices.end(), index);
+                occurrence_remap.push_back(static_cast<std::uint32_t>(found - unique_indices.begin()));
+            }
+        }
+    }
+    }
+
+    const std::size_t decode_count = contiguous_decode
+        ? static_cast<std::size_t>(contiguous_count) : unique_indices.size();
+
+    // Stage 45.4 city fast span.  The overwhelmingly common 0x0115 layout
+    // used to call GuestMemory::raw_pointer() once for every decoded vertex.
+    // A compact/non-indexed draw is contiguous by construction, so validate
+    // the full byte range once.  The exact same span can now bypass CPU
+    // conversion entirely on DX12 and be decoded by the vertex shader.
+    const bool fast_0115_layout = layout.type == 0x000115u && !layout.through &&
+        layout.morph_count == 1u && layout.weight_type == 0u &&
+        layout.normal_type == 0u && uv_generation == 0u && layout.stride == 10u;
+    // Stage 45.5 validates the compact source range once for projected draws.
+    // The dominant 0x0115 path can then hand the untouched PSP bytes to DX12
+    // without any per-vertex GuestMemory calls.
+    const std::uint8_t *contiguous_raw = nullptr;
+    std::size_t contiguous_raw_bytes = 0u;
+    if (contiguous_decode && decode_count != 0u) {
+        const std::uint64_t first_address64 = static_cast<std::uint64_t>(vertex_address) +
+            static_cast<std::uint64_t>(contiguous_first) * layout.stride;
+        const std::uint64_t byte_count64 = static_cast<std::uint64_t>(decode_count) * layout.stride;
+        if (first_address64 <= std::numeric_limits<std::uint32_t>::max() &&
+            byte_count64 <= std::numeric_limits<std::size_t>::max()) {
+            contiguous_raw_bytes = static_cast<std::size_t>(byte_count64);
+            contiguous_raw = memory.raw_pointer(
+                static_cast<std::uint32_t>(first_address64), contiguous_raw_bytes);
+        }
+    }
+    const std::uint8_t *fast_0115_raw = fast_0115_layout ? contiguous_raw : nullptr;
+    const std::size_t fast_0115_bytes = fast_0115_raw != nullptr ? contiguous_raw_bytes : 0u;
+    Vec3 fast_0115_world_normal{};
+    const Vec3 *fast_0115_world_normal_ptr = nullptr;
+    if (fast_0115_raw != nullptr && hw_lighting_on_cpu) {
+        fast_0115_world_normal = transform_normal_4x3(
+            transform.world, Vec3{0.0f, 0.0f, 1.0f});
+        if ((data24(commands[0x51u]) & 1u) != 0u)
+            fast_0115_world_normal = fast_0115_world_normal * -1.0f;
+        fast_0115_world_normal = normalized_or_001(fast_0115_world_normal);
+        fast_0115_world_normal_ptr = &fast_0115_world_normal;
+    }
+
+    const GeGpuDrawDescriptor effective_draw = gpu_effective_draw_descriptor(gpu_draw);
+    const bool sampled_texture_ready = effective_draw.texture_enabled &&
+        in.sampled_texture_ready;
+
+    // Directional-only lighting on 0x0115 is affine in vertex colour and
+    // can be performed exactly once in the VS, so the draw no longer needs
+    // CPU world transform + lighting for every vertex. Keep diagnostic/
+    // missing-texture colour overrides on the legacy CPU path so this fast
+    // path never changes their intended output.
+    std::array<float, 4> gpu_light_mul{1.0f, 1.0f, 1.0f, 1.0f};
+    std::array<float, 4> gpu_light_add{};
+    bool gpu_directional_lighting = false;
+    if (fast_0115_raw != nullptr && hw_lighting_on_cpu &&
+        fast_0115_world_normal_ptr != nullptr &&
+        !gpu_force_white_vertex_colors_enabled() && !gpu_geometry_debug_colors_enabled() &&
+        (!effective_draw.texture_enabled || sampled_texture_ready)) {
+        gpu_directional_lighting = prepare_directional_lighting_affine(
+            prepared_lighting, *fast_0115_world_normal_ptr, gpu_light_mul, gpu_light_add);
+    }
+    const bool cpu_lighting_effective = hw_lighting_on_cpu && !gpu_directional_lighting;
+    const bool flat_shading = (data24(commands[0x50u]) & 1u) == 0u;
+    GeGpuHardwareTransform hw =
+        build_gpu_hardware_transform(commands, transform, cpu_lighting_effective,
+                                     uv_generation == 1u || uv_generation == 2u);
+    // D3D12 supports strips natively; triangle fans are expanded to a list.
+    hw.primitive = primitive == 5u ? 3u : primitive;
+    hw.vertex_color_affine = gpu_directional_lighting;
+    hw.vertex_color_mul = gpu_light_mul;
+    hw.vertex_color_add = gpu_light_add;
+    hw.logical_prim_batches = std::max<std::uint32_t>(1u, logical_primitive_count);
+    hw.unique_vertices_decoded = static_cast<std::uint32_t>(decode_count);
+    hw.index_reuses = count > decode_count
+        ? count - static_cast<std::uint32_t>(decode_count) : 0u;
+
+    // The biggest 45.4 GE optimization: for the common unlit/smooth 0x0115
+    // world stream, do not manufacture a 56-byte GeGpuVertex (or even the
+    // compact 36-byte DX12 vertex) at all. Snapshot the original 10-byte PSP
+    // records and let the DX12 VS unpack them. This removes format conversion,
+    // color expansion and s16->float normalization from the serialized GE
+    // thread while cutting upload traffic by another 72% versus the new 36B
+    // stream (82% versus the original 56B stream).
+    const bool packed_0115_candidate = packed_0115_gpu_decode_enabled() &&
+        fast_0115_raw != nullptr && !cpu_lighting_effective && !flat_shading &&
+        !gpu_force_white_vertex_colors_enabled() && !gpu_geometry_debug_colors_enabled() &&
+        (!effective_draw.texture_enabled || sampled_texture_ready);
+    if (packed_0115_candidate) {
+        const auto occurrence_index = [&](std::size_t i) -> std::uint32_t {
+            if (!indexed) return static_cast<std::uint32_t>(i);
+            if (contiguous_decode) return occurrence_indices[i] - contiguous_first;
+            return occurrence_remap[i];
+        };
+        bool needs_indices = true;
+        // Stable DrawInstanced fast path. Non-indexed triangle lists were
+        // already direct; indexed lists that are literally N,N+1,N+2...
+        // are semantically identical and can drop their index stream too.
+        // This keeps the 44.7 non-indexed D3D12 submission semantics while
+        // avoiding both triangle-index construction and 10-byte vertex
+        // expansion for identity-index meshes.
+        const bool identity_indexed_triangle_list = indexed && sequential_index_stream &&
+            contiguous_decode && contiguous_first == first_index_value && decode_count == count;
+        if (direct_nonindexed_gpu_draw_enabled() &&
+            (primitive == 3u || primitive == 4u) &&
+            (primitive != 3u || (count % 3u) == 0u) && decode_count == count &&
+            (!indexed || identity_indexed_triangle_list)) {
+            needs_indices = false;
+        }
+        if (needs_indices) {
+            const std::size_t triangle_count = primitive == 3u ? count / 3u
+                : (count > 2u ? count - 2u : 0u);
+            triangle_indices.reserve(triangle_count * 3u);
+            if (primitive == 3u) {
+                for (std::size_t i = 0u; i + 2u < count; i += 3u) {
+                    triangle_indices.push_back(occurrence_index(i));
+                    triangle_indices.push_back(occurrence_index(i + 1u));
+                    triangle_indices.push_back(occurrence_index(i + 2u));
+                }
+            } else if (primitive == 4u) {
+                // D3D12 natively supports triangle strips. Preserve the PSP
+                // strip index stream instead of manufacturing 3*(N-2)
+                // triangle-list indices on the CPU. IA handles alternating
+                // winding as part of strip assembly.
+                triangle_indices.reserve(count);
+                for (std::size_t i = 0u; i < count; ++i)
+                    triangle_indices.push_back(occurrence_index(i));
+            } else {
+                for (std::size_t i = 1u; i + 1u < count; ++i) {
+                    triangle_indices.push_back(occurrence_index(0u));
+                    triangle_indices.push_back(occurrence_index(i));
+                    triangle_indices.push_back(occurrence_index(i + 1u));
+                }
+            }
+        }
+        const std::size_t packed_triangle_count = primitive == 4u
+            ? (count > 2u ? count - 2u : 0u)
+            : (needs_indices ? triangle_indices.size() / 3u : count / 3u);
+        bool accepted = false;
+        {
+            PhaseTimer accumulate_timer(g_ge_gpu_accumulate_ns);
+            accepted = ge_gpu_backend_accumulate_hardware_packed_0115(
+                effective_draw, hw,
+                std::span<const std::byte>(
+                    reinterpret_cast<const std::byte *>(fast_0115_raw), fast_0115_bytes),
+                static_cast<std::uint32_t>(decode_count), triangle_indices);
+        }
+        if (accepted) {
+            if (collect_diagnostic_stats) stats.decoded_vertices += decode_count;
+            if (collect_diagnostic_stats) stats.triangles += packed_triangle_count;
+                            return true;
+        }
+        triangle_indices.clear();
+    }
+
+    // Fallback for lit/skinned/morphed/sparse/debug draws and for any backend
+    // that does not implement the packed 0x0115 stream.
+    if (decoded_vertices.size() < decode_count) decoded_vertices.resize(decode_count);
+    const std::span<GeGpuVertex> decoded(decoded_vertices.data(), decode_count);
+    {
+    PhaseTimer vertex_timer(g_ge_vertex_decode_ns);
+    const auto decode_one = [&](std::size_t i, std::string &decode_error) -> bool {
+        const std::uint32_t index = contiguous_decode
+            ? contiguous_first + static_cast<std::uint32_t>(i) : unique_indices[i];
+        if (fast_0115_raw != nullptr) {
+            return decode_model_vertex_0115_for_gpu_fast(
+                memory, vertex_address + index * layout.stride, layout, transform, commands,
+                cpu_lighting_effective, cpu_lighting_effective ? &prepared_lighting : nullptr,
+                decoded_vertices[i], decode_error,
+                fast_0115_raw + i * static_cast<std::size_t>(layout.stride),
+                fast_0115_world_normal_ptr);
+        }
+        return decode_model_vertex_for_gpu(memory, vertex_address + index * layout.stride,
+                                           layout, transform, commands,
+                                           cpu_lighting_effective,
+                                           cpu_lighting_effective ? &prepared_lighting : nullptr,
+                                           uv_generation, decoded_vertices[i], decode_error);
+    };
+
+    RowWorkerPool &decode_pool = RowWorkerPool::instance();
+    const bool expensive_vertex = cpu_lighting_effective || layout.weight_type != 0u;
+    const bool parallel_decode = in.allow_parallel && parallel_vertex_decode_enabled() &&
+        decode_pool.worker_count() > 1u && decode_count >=
+            parallel_vertex_decode_threshold(expensive_vertex) &&
+        decode_count <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
+    if (parallel_decode) {
+        std::atomic<bool> decode_failed{false};
+        std::array<std::string, RowWorkerPool::kMaxThreads> decode_errors{};
+        const std::size_t vertices_per_participant = expensive_vertex ? 64u : 128u;
+        const unsigned useful_participants = std::max(2u, std::min<unsigned>(
+            std::min(decode_pool.worker_count(), parallel_vertex_decode_max_participants()),
+            static_cast<unsigned>((decode_count + vertices_per_participant - 1u) /
+                                  vertices_per_participant)));
+        decode_pool.run(0, static_cast<std::int32_t>(decode_count - 1u),
+            [&](unsigned participant, std::int32_t first, std::int32_t last) {
+                std::string &local_error = decode_errors[participant];
+                for (std::int32_t row = first; row <= last; ++row) {
+                    if (decode_failed.load(std::memory_order_relaxed)) break;
+                    if (!decode_one(static_cast<std::size_t>(row), local_error)) {
+                        decode_failed.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            }, useful_participants);
+        if (decode_failed.load(std::memory_order_relaxed)) {
+            for (const std::string &local_error : decode_errors) {
+                if (!local_error.empty()) { error = local_error; break; }
+            }
+            if (error.empty()) error = "parallel hardware vertex decode failed";
+            return false;
+        }
+    } else {
+        for (std::size_t i = 0u; i < decode_count; ++i) {
+            if (!decode_one(i, error)) return false;
+        }
+    }
+    if (collect_diagnostic_stats) stats.decoded_vertices += decoded.size();
+    }
+
+    const std::uint32_t alpha_control = pack_gpu_alpha_control(effective_draw);
+    const std::uint32_t fog_control = pack_gpu_fog_control(effective_draw);
+    std::uint32_t transform_control = 1u;
+    if (hw.cull_enabled) transform_control |= 2u;
+    if (hw.accept_counter_clockwise) transform_control |= 4u;
+    if (hw.depth_clip_enabled) transform_control |= 8u;
+
+    auto packed_to_color = [](std::uint32_t rgba) noexcept {
+        return Color{static_cast<std::uint8_t>(rgba & 0xFFu),
+                     static_cast<std::uint8_t>((rgba >> 8u) & 0xFFu),
+                     static_cast<std::uint8_t>((rgba >> 16u) & 0xFFu),
+                     static_cast<std::uint8_t>((rgba >> 24u) & 0xFFu)};
+    };
+    auto finalize_vertex = [&](GeGpuVertex vertex) {
+        Color color = packed_to_color(vertex.rgba);
+        if (gpu_force_white_vertex_colors_enabled()) {
+            color = Color{255u, 255u, 255u, 255u};
+        } else if (gpu_geometry_debug_colors_enabled()) {
+            color = gpu_draw_debug_color(effective_draw);
+        } else if (effective_draw.texture_enabled && !sampled_texture_ready) {
+            color = gpu_texture_debug_color(effective_draw, color);
+        }
+        vertex.rgba = pack_gpu_color(color);
+        vertex.alpha_control = alpha_control;
+        vertex.texture_control = 0u;  // backend fills current texture function.
+        vertex.texture_env = effective_draw.texture_env;
+        vertex.fog_control = fog_control;
+        vertex.transform_control = transform_control;
+        return vertex;
+    };
+
+    // Stage 43: smooth shading no longer copies the entire decoded vertex
+    // vector into a second submission vector. The decoded storage is private
+    // to this draw, so finalize it in place. Flat shading still needs
+    // triangle-local duplication because provoking-vertex colour semantics
+    // intentionally assign one colour to all three compact model vertices.
+    if (!flat_shading) {
+        // Without a debug colour override the colour passes through
+        // unchanged, so only the per-draw control words need writing.
+        const bool recolor = gpu_force_white_vertex_colors_enabled() ||
+            gpu_geometry_debug_colors_enabled() ||
+            (effective_draw.texture_enabled && !sampled_texture_ready);
+        if (recolor) {
+            for (GeGpuVertex &vertex : decoded)
+                vertex = finalize_vertex(vertex);
+        } else {
+            const std::uint32_t texture_env = effective_draw.texture_env;
+            for (GeGpuVertex &vertex : decoded) {
+                vertex.alpha_control = alpha_control;
+                vertex.texture_control = 0u;
+                vertex.texture_env = texture_env;
+                vertex.fog_control = fog_control;
+                vertex.transform_control = transform_control;
+            }
+        }
+
+        // The most common model path -- non-indexed PSP TRIANGLES -- is
+        // already an exact triangle stream. Do not manufacture and upload
+        // 0,1,2,3,... uint32 indices merely to call vkCmdDrawIndexed. An
+        // empty index span tells the backend to merge/submit it with vkCmdDraw.
+        if (direct_nonindexed_gpu_draw_enabled() &&
+            !indexed && primitive == 3u && (count % 3u) == 0u &&
+            decoded.size() == count) {
+            if (collect_diagnostic_stats) stats.triangles += count / 3u;
+            {
+                PhaseTimer accumulate_timer(g_ge_gpu_accumulate_ns);
+                accumulate_hardware_draw(
+                    effective_draw, hw, decoded, {}, in);
+            }
+                            return true;
+        }
+    }
+    const auto occurrence_index = [&](std::size_t i) -> std::uint32_t {
+        if (!indexed) return static_cast<std::uint32_t>(i);
+        if (contiguous_decode) return occurrence_indices[i] - contiguous_first;
+        return occurrence_remap[i];
+    };
+    auto emit_triangle = [&](std::uint32_t ia, std::uint32_t ib, std::uint32_t ic) {
+        if (flat_shading) {
+            GeGpuVertex a = decoded_vertices[ia];
+            GeGpuVertex b = decoded_vertices[ib];
+            GeGpuVertex c = decoded_vertices[ic];
+            const std::uint32_t flat_color = c.rgba;
+            a.rgba = b.rgba = c.rgba = flat_color;
+            const std::uint32_t base = static_cast<std::uint32_t>(submitted_vertices.size());
+            submitted_vertices.push_back(finalize_vertex(a));
+            submitted_vertices.push_back(finalize_vertex(b));
+            submitted_vertices.push_back(finalize_vertex(c));
+            triangle_indices.push_back(base + 0u);
+            triangle_indices.push_back(base + 1u);
+            triangle_indices.push_back(base + 2u);
+            ++stats.flat_shaded_primitives;
+        } else {
+            triangle_indices.push_back(ia);
+            triangle_indices.push_back(ib);
+            triangle_indices.push_back(ic);
+        }
+        if (collect_diagnostic_stats) ++stats.triangles;
+    };
+
+    const std::size_t triangle_count = primitive == 3u ? count / 3u
+        : (count > 2u ? count - 2u : 0u);
+    // Smooth shading only reorders indices: write them straight into a
+    // pre-sized buffer, with the index lookup specialized per stream kind,
+    // instead of three push_backs and three branches per triangle.
+    const auto build_smooth_indices = [&](auto index_of) {
+        triangle_indices.resize(triangle_count * 3u);
+        std::uint32_t *out = triangle_indices.data();
+        if (primitive == 3u) {
+            for (std::size_t i = 0u; i + 2u < count; i += 3u) {
+                out[0] = index_of(i); out[1] = index_of(i + 1u); out[2] = index_of(i + 2u);
+                out += 3;
+            }
+        } else if (primitive == 4u) {
+            for (std::size_t i = 0u; i + 2u < count; ++i) {
+                const bool odd = (i & 1u) != 0u;
+                out[0] = index_of(odd ? i + 1u : i);
+                out[1] = index_of(odd ? i : i + 1u);
+                out[2] = index_of(i + 2u);
+                out += 3;
+            }
+        } else {
+            const std::uint32_t pivot = index_of(0u);
+            for (std::size_t i = 1u; i + 1u < count; ++i) {
+                out[0] = pivot; out[1] = index_of(i); out[2] = index_of(i + 1u);
+                out += 3;
+            }
+        }
+        if (collect_diagnostic_stats) stats.triangles += triangle_count;
+    };
+    if (!flat_shading) {
+        if (!indexed) {
+            build_smooth_indices([](std::size_t i) { return static_cast<std::uint32_t>(i); });
+        } else if (contiguous_decode) {
+            const std::uint32_t *source = occurrence_indices.data();
+            const std::uint32_t base = contiguous_first;
+            build_smooth_indices([source, base](std::size_t i) { return source[i] - base; });
+        } else {
+            const std::uint32_t *source = occurrence_remap.data();
+            build_smooth_indices([source](std::size_t i) { return source[i]; });
+        }
+    } else {
+    triangle_indices.reserve(triangle_count * 3u);
+    submitted_vertices.reserve(triangle_count * 3u);
+    if (primitive == 3u) {
+        for (std::size_t i = 0u; i + 2u < count; i += 3u)
+            emit_triangle(occurrence_index(i), occurrence_index(i + 1u),
+                          occurrence_index(i + 2u));
+    } else if (primitive == 4u) {
+        for (std::size_t i = 0u; i + 2u < count; ++i) {
+            if ((i & 1u) == 0u)
+                emit_triangle(occurrence_index(i), occurrence_index(i + 1u),
+                              occurrence_index(i + 2u));
+            else
+                emit_triangle(occurrence_index(i + 1u), occurrence_index(i),
+                              occurrence_index(i + 2u));
+        }
+    } else {
+        for (std::size_t i = 1u; i + 1u < count; ++i)
+            emit_triangle(occurrence_index(0u), occurrence_index(i),
+                          occurrence_index(i + 1u));
+    }
+    }
+
+    {
+        PhaseTimer accumulate_timer(g_ge_gpu_accumulate_ns);
+        const std::span<const GeGpuVertex> upload_vertices = flat_shading
+            ? std::span<const GeGpuVertex>(submitted_vertices)
+            : std::span<const GeGpuVertex>(decoded);
+        // This fallback explicitly materializes triangles above (including
+        // strips/fans), so submit it as a list. Packed/raw fast paths return
+        // earlier and preserve native strip topology.
+        GeGpuHardwareTransform fallback_hw = hw;
+        fallback_hw.primitive = 3u;
+        accumulate_hardware_draw(
+            effective_draw, fallback_hw, upload_vertices, triangle_indices, in);
+    }
+            return true;
+}
+
+// Guest memory as seen by a deferred draw: copies of its vertex range and
+// index stream, taken when the draw was queued. Anything outside them reads as
+// absent, so a draw can never observe memory the game changed afterwards.
+struct SnapshotMemory {
+    std::uint32_t vertex_base{};
+    std::vector<std::uint8_t> vertices;
+    std::uint32_t index_base{};
+    std::vector<std::uint8_t> indices;
+
+    [[nodiscard]] const std::uint8_t *raw_pointer(std::uint32_t address, std::size_t size) const noexcept {
+        const auto inside = [&](std::uint32_t base, const std::vector<std::uint8_t> &data) {
+            return address >= base && static_cast<std::uint64_t>(address - base) + size <= data.size();
+        };
+        if (inside(vertex_base, vertices)) return vertices.data() + (address - vertex_base);
+        if (inside(index_base, indices)) return indices.data() + (address - index_base);
+        return nullptr;
+    }
+    [[nodiscard]] bool contains(std::uint32_t address, std::size_t size) const noexcept {
+        return raw_pointer(address, size) != nullptr;
+    }
+    [[nodiscard]] std::uint8_t aot_load8(std::uint32_t address) const noexcept {
+        const std::uint8_t *p = raw_pointer(address, 1u);
+        return p != nullptr ? p[0] : 0u;
+    }
+    [[nodiscard]] std::uint16_t aot_load16(std::uint32_t address) const noexcept {
+        const std::uint8_t *p = raw_pointer(address, 2u);
+        return p != nullptr ? static_cast<std::uint16_t>(p[0] | (p[1] << 8u)) : 0u;
+    }
+    [[nodiscard]] std::uint32_t aot_load32(std::uint32_t address) const noexcept {
+        const std::uint8_t *p = raw_pointer(address, 4u);
+        return p != nullptr ? (static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8u) |
+                               (static_cast<std::uint32_t>(p[2]) << 16u) |
+                               (static_cast<std::uint32_t>(p[3]) << 24u)) : 0u;
+    }
+};
+
+#if defined(__ANDROID__)
+struct DeferredHardwareDraw {
+    HardwareDrawInputs inputs;
+    SnapshotMemory memory;
+};
+
+// Recycled between draws: each keeps its snapshot buffers' capacity, so a
+// queued draw costs copies but no allocation.
+std::mutex g_deferred_draw_pool_mutex;
+std::vector<std::unique_ptr<DeferredHardwareDraw>> g_deferred_draw_pool;
+
+std::unique_ptr<DeferredHardwareDraw> acquire_deferred_draw() {
+    {
+        std::lock_guard lock(g_deferred_draw_pool_mutex);
+        if (!g_deferred_draw_pool.empty()) {
+            std::unique_ptr<DeferredHardwareDraw> draw = std::move(g_deferred_draw_pool.back());
+            g_deferred_draw_pool.pop_back();
+            return draw;
+        }
+    }
+    return std::make_unique<DeferredHardwareDraw>();
+}
+
+void release_deferred_draw(std::unique_ptr<DeferredHardwareDraw> draw) {
+    // Keep typical snapshots' capacity, but not the rare multi-hundred-KB one:
+    // over a session every pooled entry would otherwise grow to the largest
+    // draw it ever carried.
+    constexpr std::size_t kKeepBytes = 64u * 1024u;
+    if (draw->memory.vertices.capacity() > kKeepBytes) std::vector<std::uint8_t>().swap(draw->memory.vertices);
+    if (draw->memory.indices.capacity() > kKeepBytes) std::vector<std::uint8_t>().swap(draw->memory.indices);
+    std::lock_guard lock(g_deferred_draw_pool_mutex);
+    if (g_deferred_draw_pool.size() < 4096u) g_deferred_draw_pool.push_back(std::move(draw));
+}
+
+void run_deferred_hardware_draw(void *context) {
+    std::unique_ptr<DeferredHardwareDraw> draw(static_cast<DeferredHardwareDraw *>(context));
+    GeRenderStats stats{};
+    std::string error;
+    if (!run_hardware_draw(draw->memory, draw->inputs, stats, false, error)) {
+        static std::atomic<unsigned> logged{0u};
+        if (logged.fetch_add(1u, std::memory_order_relaxed) < 20u)
+            __android_log_print(ANDROID_LOG_WARN, "VCSGe", "deferred draw dropped: %s", error.c_str());
+    }
+    release_deferred_draw(std::move(draw));
+}
+
+// Queues the draw with copies of the bytes it will read. False: not deferred
+// (deferral off, or a range that cannot be captured); run it inline instead.
+bool defer_hardware_draw(const psprecomp::GuestMemory &memory, const HardwareDrawInputs &in) {
+    if (!ge_gpu_backend_deferral_enabled()) return false;
+    const VertexLayout &layout = in.layout;
+    std::uint32_t lower = 0u, upper = in.count == 0u ? 0u : in.count - 1u;
+    if (in.isize != 0u) {
+        const auto indices = make_index_reader(memory, in.index_address, layout.index_type, in.count);
+        lower = std::numeric_limits<std::uint32_t>::max();
+        upper = 0u;
+        for (std::uint32_t i = 0u; i < in.count; ++i) {
+            const std::uint32_t index = indices(i);
+            lower = std::min(lower, index);
+            upper = std::max(upper, index);
+        }
+        if (in.count == 0u) lower = 0u;
+    }
+    const std::uint64_t first = static_cast<std::uint64_t>(in.vertex_address) +
+        static_cast<std::uint64_t>(lower) * layout.stride;
+    const std::uint64_t bytes = (static_cast<std::uint64_t>(upper) - lower + 1u) * layout.stride;
+    // Sparse streams spanning megabytes are left inline rather than copied.
+    if (bytes == 0u || bytes > 4u * 1024u * 1024u || first > 0xFFFFFFFFull) return false;
+    const std::uint8_t *vertex_bytes = memory.raw_pointer(static_cast<std::uint32_t>(first),
+                                                          static_cast<std::size_t>(bytes));
+    const std::size_t index_bytes = static_cast<std::size_t>(in.count) * in.isize;
+    const std::uint8_t *index_data = index_bytes != 0u
+        ? memory.raw_pointer(in.index_address, index_bytes) : nullptr;
+    if (vertex_bytes == nullptr || (index_bytes != 0u && index_data == nullptr)) return false;
+    try {
+        std::unique_ptr<DeferredHardwareDraw> draw = acquire_deferred_draw();
+        draw->inputs = in;
+        draw->inputs.allow_parallel = false;  // the worker pool belongs to the game thread
+        draw->memory.vertex_base = static_cast<std::uint32_t>(first);
+        draw->memory.vertices.assign(vertex_bytes, vertex_bytes + bytes);
+        draw->memory.index_base = in.index_address;
+        if (index_bytes != 0u) draw->memory.indices.assign(index_data, index_data + index_bytes);
+        else draw->memory.indices.clear();
+        if (!ge_gpu_backend_defer(&run_deferred_hardware_draw, draw.get())) {
+            release_deferred_draw(std::move(draw));
+            return false;
+        }
+        (void)draw.release();
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+#endif
 
 bool render_ge_primitive(psprecomp::GuestMemory &memory,
                          const std::array<std::uint32_t, 256> &commands,
@@ -4186,22 +4887,33 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
             const std::uint32_t clut_bytes = (last - first + 1u) * entry_bytes;
             if (const std::uint8_t *clut = memory.raw_pointer(
                     gpu_draw.clut_address + offset_bytes, clut_bytes)) {
-                std::uint32_t checksum = 2166136261u;
+                // Only a cache key: any well-mixed hash of these bytes works.
+                // Two 64-bit lanes over 16 bytes per step instead of FNV-1a's
+                // serial multiply per 4 bytes, which was ~2% of a driving frame
+                // (one palette window per paletted draw, up to 1 KB each).
+                std::uint64_t lane0 = 0x9E3779B97F4A7C15ull ^ clut_bytes;
+                std::uint64_t lane1 = 0xC2B2AE3D27D4EB4Full;
                 std::uint32_t offset = 0u;
-                for (; offset + 4u <= clut_bytes; offset += 4u) {
-                    const std::uint32_t word = static_cast<std::uint32_t>(clut[offset]) |
-                        (static_cast<std::uint32_t>(clut[offset + 1u]) << 8u) |
-                        (static_cast<std::uint32_t>(clut[offset + 2u]) << 16u) |
-                        (static_cast<std::uint32_t>(clut[offset + 3u]) << 24u);
-                    checksum ^= word;
-                    checksum *= 16777619u;
+                for (; offset + 16u <= clut_bytes; offset += 16u) {
+                    std::uint64_t a = 0u, b = 0u;
+                    std::memcpy(&a, clut + offset, 8u);
+                    std::memcpy(&b, clut + offset + 8u, 8u);
+                    lane0 = (lane0 ^ a) * 0x100000001B3ull;
+                    lane1 = (lane1 ^ b) * 0x9FB21C651E98DF25ull;
+                    lane0 ^= lane0 >> 29u;
+                    lane1 ^= lane1 >> 31u;
                 }
-                if (offset < clut_bytes) {
-                    std::uint32_t tail = clut[offset];
-                    if (offset + 1u < clut_bytes) tail |= static_cast<std::uint32_t>(clut[offset + 1u]) << 8u;
-                    checksum ^= tail;
-                    checksum *= 16777619u;
-                }
+                std::uint64_t tail = 0u;
+                if (offset < clut_bytes)
+                    std::memcpy(&tail, clut + offset, std::min<std::uint32_t>(8u, clut_bytes - offset));
+                std::uint64_t tail2 = 0u;
+                if (offset + 8u < clut_bytes)
+                    std::memcpy(&tail2, clut + offset + 8u, clut_bytes - offset - 8u);
+                std::uint64_t h = lane0 ^ (lane1 * 0xFF51AFD7ED558CCDull) ^ tail ^ (tail2 * 0xC4CEB9FE1A85EC53ull);
+                h ^= h >> 33u; h *= 0xFF51AFD7ED558CCDull;
+                h ^= h >> 33u; h *= 0xC4CEB9FE1A85EC53ull;
+                h ^= h >> 33u;
+                const std::uint32_t checksum = static_cast<std::uint32_t>(h ^ (h >> 32u));
                 gpu_draw.clut_checksum = checksum;
             }
         }
@@ -4415,408 +5127,33 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
                 }
             }
         }
-        static thread_local std::vector<std::uint32_t> occurrence_indices;
-        static thread_local std::vector<std::uint32_t> unique_indices;
-        static thread_local std::vector<std::uint32_t> occurrence_remap;
-        static thread_local std::vector<GeGpuVertex> decoded_vertices;
-        static thread_local std::vector<GeGpuVertex> submitted_vertices;
-        static thread_local std::vector<std::uint32_t> triangle_indices;
-        occurrence_indices.clear();
-        unique_indices.clear();
-        occurrence_remap.clear();
-        decoded_vertices.clear();
-        submitted_vertices.clear();
-        triangle_indices.clear();
-
-        // Common VCS meshes are either non-indexed or index a compact contiguous
-        // vertex range.  Do not manufacture 0..N identity vectors (nor a second
-        // remap vector) for those cases.  Sparse streams keep the conservative
-        // sorted-unique fallback.
-        const bool indexed = isize != 0u;
-        bool contiguous_decode = !indexed;
-        bool sequential_index_stream = indexed;
-        std::uint32_t first_index_value = 0u;
-        std::uint32_t contiguous_first = 0u;
-        std::uint32_t contiguous_count = indexed ? 0u : count;
-
-        {
-        PhaseTimer vertex_timer(g_ge_vertex_decode_ns);
-        if (indexed) {
-            occurrence_indices.reserve(count);
-            const IndexStreamReader draw_indices =
-                make_index_reader(memory, index_address, layout.index_type, count);
-            std::uint32_t lower = std::numeric_limits<std::uint32_t>::max();
-            std::uint32_t upper = 0u;
-            for (std::uint32_t i = 0u; i < count; ++i) {
-                const std::uint32_t index = draw_indices(i);
-                occurrence_indices.push_back(index);
-                if (i == 0u) {
-                    first_index_value = index;
-                } else if (index != first_index_value + i) {
-                    sequential_index_stream = false;
-                }
-                lower = std::min(lower, index);
-                upper = std::max(upper, index);
-            }
-            const std::uint64_t range64 = count == 0u ? 0u
-                : static_cast<std::uint64_t>(upper) - lower + 1u;
-            const bool compact_range = range64 != 0u && range64 <= 65536u &&
-                range64 <= std::max<std::uint64_t>(64u, static_cast<std::uint64_t>(count) * 2u);
-            if (compact_range) {
-                contiguous_decode = true;
-                contiguous_first = lower;
-                contiguous_count = static_cast<std::uint32_t>(range64);
-            } else {
-                unique_indices = occurrence_indices;
-                std::sort(unique_indices.begin(), unique_indices.end());
-                unique_indices.erase(std::unique(unique_indices.begin(), unique_indices.end()),
-                                     unique_indices.end());
-                occurrence_remap.reserve(count);
-                for (std::uint32_t index : occurrence_indices) {
-                    const auto found = std::lower_bound(unique_indices.begin(), unique_indices.end(), index);
-                    occurrence_remap.push_back(static_cast<std::uint32_t>(found - unique_indices.begin()));
-                }
-            }
+        HardwareDrawInputs inputs;
+        inputs.commands = commands;
+        inputs.transform = transform;
+        inputs.layout = layout;
+        inputs.prepared_lighting = prepared_lighting;
+        inputs.gpu_draw = gpu_draw;
+        const GeGpuDrawDescriptor effective_for_texture = gpu_effective_draw_descriptor(gpu_draw);
+        inputs.sampled_texture_ready = effective_for_texture.texture_enabled &&
+            ge_gpu_backend_texture_available(effective_for_texture);
+#if defined(__ANDROID__)
+        inputs.texture = ge_gpu_backend_begin_hardware_draw(effective_for_texture);
+#endif
+        inputs.hw_lighting_on_cpu = hw_lighting_on_cpu;
+        inputs.uv_generation = uv_generation;
+        inputs.primitive = primitive;
+        inputs.count = count;
+        inputs.vertex_address = vertex_address;
+        inputs.index_address = index_address;
+        inputs.isize = isize;
+        inputs.logical_primitive_count = logical_primitive_count;
+#if defined(__ANDROID__)
+        if (defer_hardware_draw(memory, inputs)) {
+            advance_stream();
+            return true;
         }
-        }
-
-        const std::size_t decode_count = contiguous_decode
-            ? static_cast<std::size_t>(contiguous_count) : unique_indices.size();
-
-        // Stage 45.4 city fast span.  The overwhelmingly common 0x0115 layout
-        // used to call GuestMemory::raw_pointer() once for every decoded vertex.
-        // A compact/non-indexed draw is contiguous by construction, so validate
-        // the full byte range once.  The exact same span can now bypass CPU
-        // conversion entirely on DX12 and be decoded by the vertex shader.
-        const bool fast_0115_layout = layout.type == 0x000115u && !layout.through &&
-            layout.morph_count == 1u && layout.weight_type == 0u &&
-            layout.normal_type == 0u && uv_generation == 0u && layout.stride == 10u;
-        // Stage 45.5 validates the compact source range once for projected draws.
-        // The dominant 0x0115 path can then hand the untouched PSP bytes to DX12
-        // without any per-vertex GuestMemory calls.
-        const std::uint8_t *contiguous_raw = nullptr;
-        std::size_t contiguous_raw_bytes = 0u;
-        if (contiguous_decode && decode_count != 0u) {
-            const std::uint64_t first_address64 = static_cast<std::uint64_t>(vertex_address) +
-                static_cast<std::uint64_t>(contiguous_first) * layout.stride;
-            const std::uint64_t byte_count64 = static_cast<std::uint64_t>(decode_count) * layout.stride;
-            if (first_address64 <= std::numeric_limits<std::uint32_t>::max() &&
-                byte_count64 <= std::numeric_limits<std::size_t>::max()) {
-                contiguous_raw_bytes = static_cast<std::size_t>(byte_count64);
-                contiguous_raw = memory.raw_pointer(
-                    static_cast<std::uint32_t>(first_address64), contiguous_raw_bytes);
-            }
-        }
-        const std::uint8_t *fast_0115_raw = fast_0115_layout ? contiguous_raw : nullptr;
-        const std::size_t fast_0115_bytes = fast_0115_raw != nullptr ? contiguous_raw_bytes : 0u;
-        Vec3 fast_0115_world_normal{};
-        const Vec3 *fast_0115_world_normal_ptr = nullptr;
-        if (fast_0115_raw != nullptr && hw_lighting_on_cpu) {
-            fast_0115_world_normal = transform_normal_4x3(
-                transform.world, Vec3{0.0f, 0.0f, 1.0f});
-            if ((data24(commands[0x51u]) & 1u) != 0u)
-                fast_0115_world_normal = fast_0115_world_normal * -1.0f;
-            fast_0115_world_normal = normalized_or_001(fast_0115_world_normal);
-            fast_0115_world_normal_ptr = &fast_0115_world_normal;
-        }
-
-        const GeGpuDrawDescriptor effective_draw = gpu_effective_draw_descriptor(gpu_draw);
-        const bool sampled_texture_ready = effective_draw.texture_enabled &&
-            ge_gpu_backend_texture_available(effective_draw);
-
-        // Directional-only lighting on 0x0115 is affine in vertex colour and
-        // can be performed exactly once in the VS, so the draw no longer needs
-        // CPU world transform + lighting for every vertex. Keep diagnostic/
-        // missing-texture colour overrides on the legacy CPU path so this fast
-        // path never changes their intended output.
-        std::array<float, 4> gpu_light_mul{1.0f, 1.0f, 1.0f, 1.0f};
-        std::array<float, 4> gpu_light_add{};
-        bool gpu_directional_lighting = false;
-        if (fast_0115_raw != nullptr && hw_lighting_on_cpu &&
-            fast_0115_world_normal_ptr != nullptr &&
-            !gpu_force_white_vertex_colors_enabled() && !gpu_geometry_debug_colors_enabled() &&
-            (!effective_draw.texture_enabled || sampled_texture_ready)) {
-            gpu_directional_lighting = prepare_directional_lighting_affine(
-                prepared_lighting, *fast_0115_world_normal_ptr, gpu_light_mul, gpu_light_add);
-        }
-        const bool cpu_lighting_effective = hw_lighting_on_cpu && !gpu_directional_lighting;
-        const bool flat_shading = (data24(commands[0x50u]) & 1u) == 0u;
-        GeGpuHardwareTransform hw =
-            build_gpu_hardware_transform(commands, transform, cpu_lighting_effective,
-                                         uv_generation == 1u || uv_generation == 2u);
-        // D3D12 supports strips natively; triangle fans are expanded to a list.
-        hw.primitive = primitive == 5u ? 3u : primitive;
-        hw.vertex_color_affine = gpu_directional_lighting;
-        hw.vertex_color_mul = gpu_light_mul;
-        hw.vertex_color_add = gpu_light_add;
-        hw.logical_prim_batches = std::max<std::uint32_t>(1u, logical_primitive_count);
-        hw.unique_vertices_decoded = static_cast<std::uint32_t>(decode_count);
-        hw.index_reuses = count > decode_count
-            ? count - static_cast<std::uint32_t>(decode_count) : 0u;
-
-        // The biggest 45.4 GE optimization: for the common unlit/smooth 0x0115
-        // world stream, do not manufacture a 56-byte GeGpuVertex (or even the
-        // compact 36-byte DX12 vertex) at all. Snapshot the original 10-byte PSP
-        // records and let the DX12 VS unpack them. This removes format conversion,
-        // color expansion and s16->float normalization from the serialized GE
-        // thread while cutting upload traffic by another 72% versus the new 36B
-        // stream (82% versus the original 56B stream).
-        const bool packed_0115_candidate = packed_0115_gpu_decode_enabled() &&
-            fast_0115_raw != nullptr && !cpu_lighting_effective && !flat_shading &&
-            !gpu_force_white_vertex_colors_enabled() && !gpu_geometry_debug_colors_enabled() &&
-            (!effective_draw.texture_enabled || sampled_texture_ready);
-        if (packed_0115_candidate) {
-            const auto occurrence_index = [&](std::size_t i) -> std::uint32_t {
-                if (!indexed) return static_cast<std::uint32_t>(i);
-                if (contiguous_decode) return occurrence_indices[i] - contiguous_first;
-                return occurrence_remap[i];
-            };
-            bool needs_indices = true;
-            // Stable DrawInstanced fast path. Non-indexed triangle lists were
-            // already direct; indexed lists that are literally N,N+1,N+2...
-            // are semantically identical and can drop their index stream too.
-            // This keeps the 44.7 non-indexed D3D12 submission semantics while
-            // avoiding both triangle-index construction and 10-byte vertex
-            // expansion for identity-index meshes.
-            const bool identity_indexed_triangle_list = indexed && sequential_index_stream &&
-                contiguous_decode && contiguous_first == first_index_value && decode_count == count;
-            if (direct_nonindexed_gpu_draw_enabled() &&
-                (primitive == 3u || primitive == 4u) &&
-                (primitive != 3u || (count % 3u) == 0u) && decode_count == count &&
-                (!indexed || identity_indexed_triangle_list)) {
-                needs_indices = false;
-            }
-            if (needs_indices) {
-                const std::size_t triangle_count = primitive == 3u ? count / 3u
-                    : (count > 2u ? count - 2u : 0u);
-                triangle_indices.reserve(triangle_count * 3u);
-                if (primitive == 3u) {
-                    for (std::size_t i = 0u; i + 2u < count; i += 3u) {
-                        triangle_indices.push_back(occurrence_index(i));
-                        triangle_indices.push_back(occurrence_index(i + 1u));
-                        triangle_indices.push_back(occurrence_index(i + 2u));
-                    }
-                } else if (primitive == 4u) {
-                    // D3D12 natively supports triangle strips. Preserve the PSP
-                    // strip index stream instead of manufacturing 3*(N-2)
-                    // triangle-list indices on the CPU. IA handles alternating
-                    // winding as part of strip assembly.
-                    triangle_indices.reserve(count);
-                    for (std::size_t i = 0u; i < count; ++i)
-                        triangle_indices.push_back(occurrence_index(i));
-                } else {
-                    for (std::size_t i = 1u; i + 1u < count; ++i) {
-                        triangle_indices.push_back(occurrence_index(0u));
-                        triangle_indices.push_back(occurrence_index(i));
-                        triangle_indices.push_back(occurrence_index(i + 1u));
-                    }
-                }
-            }
-            const std::size_t packed_triangle_count = primitive == 4u
-                ? (count > 2u ? count - 2u : 0u)
-                : (needs_indices ? triangle_indices.size() / 3u : count / 3u);
-            bool accepted = false;
-            {
-                PhaseTimer accumulate_timer(g_ge_gpu_accumulate_ns);
-                accepted = ge_gpu_backend_accumulate_hardware_packed_0115(
-                    effective_draw, hw,
-                    std::span<const std::byte>(
-                        reinterpret_cast<const std::byte *>(fast_0115_raw), fast_0115_bytes),
-                    static_cast<std::uint32_t>(decode_count), triangle_indices);
-            }
-            if (accepted) {
-                if (collect_diagnostic_stats) stats.decoded_vertices += decode_count;
-                if (collect_diagnostic_stats) stats.triangles += packed_triangle_count;
-                advance_stream();
-                return true;
-            }
-            triangle_indices.clear();
-        }
-
-        // Fallback for lit/skinned/morphed/sparse/debug draws and for any backend
-        // that does not implement the packed 0x0115 stream.
-        decoded_vertices.resize(decode_count);
-        {
-        PhaseTimer vertex_timer(g_ge_vertex_decode_ns);
-        const auto decode_one = [&](std::size_t i, std::string &decode_error) -> bool {
-            const std::uint32_t index = contiguous_decode
-                ? contiguous_first + static_cast<std::uint32_t>(i) : unique_indices[i];
-            if (fast_0115_raw != nullptr) {
-                return decode_model_vertex_0115_for_gpu_fast(
-                    memory, vertex_address + index * layout.stride, layout, transform, commands,
-                    cpu_lighting_effective, cpu_lighting_effective ? &prepared_lighting : nullptr,
-                    decoded_vertices[i], decode_error,
-                    fast_0115_raw + i * static_cast<std::size_t>(layout.stride),
-                    fast_0115_world_normal_ptr);
-            }
-            return decode_model_vertex_for_gpu(memory, vertex_address + index * layout.stride,
-                                               layout, transform, commands,
-                                               cpu_lighting_effective,
-                                               cpu_lighting_effective ? &prepared_lighting : nullptr,
-                                               uv_generation, decoded_vertices[i], decode_error);
-        };
-
-        RowWorkerPool &decode_pool = RowWorkerPool::instance();
-        const bool expensive_vertex = cpu_lighting_effective || layout.weight_type != 0u;
-        const bool parallel_decode = parallel_vertex_decode_enabled() &&
-            decode_pool.worker_count() > 1u && decode_count >=
-                parallel_vertex_decode_threshold(expensive_vertex) &&
-            decode_count <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
-        if (parallel_decode) {
-            std::atomic<bool> decode_failed{false};
-            std::array<std::string, RowWorkerPool::kMaxThreads> decode_errors{};
-            const std::size_t vertices_per_participant = expensive_vertex ? 64u : 128u;
-            const unsigned useful_participants = std::max(2u, std::min<unsigned>(
-                std::min(decode_pool.worker_count(), parallel_vertex_decode_max_participants()),
-                static_cast<unsigned>((decode_count + vertices_per_participant - 1u) /
-                                      vertices_per_participant)));
-            decode_pool.run(0, static_cast<std::int32_t>(decode_count - 1u),
-                [&](unsigned participant, std::int32_t first, std::int32_t last) {
-                    std::string &local_error = decode_errors[participant];
-                    for (std::int32_t row = first; row <= last; ++row) {
-                        if (decode_failed.load(std::memory_order_relaxed)) break;
-                        if (!decode_one(static_cast<std::size_t>(row), local_error)) {
-                            decode_failed.store(true, std::memory_order_relaxed);
-                            break;
-                        }
-                    }
-                }, useful_participants);
-            if (decode_failed.load(std::memory_order_relaxed)) {
-                for (const std::string &local_error : decode_errors) {
-                    if (!local_error.empty()) { error = local_error; break; }
-                }
-                if (error.empty()) error = "parallel hardware vertex decode failed";
-                return false;
-            }
-        } else {
-            for (std::size_t i = 0u; i < decode_count; ++i) {
-                if (!decode_one(i, error)) return false;
-            }
-        }
-        if (collect_diagnostic_stats) stats.decoded_vertices += decoded_vertices.size();
-        }
-
-        const std::uint32_t alpha_control = pack_gpu_alpha_control(effective_draw);
-        const std::uint32_t fog_control = pack_gpu_fog_control(effective_draw);
-        std::uint32_t transform_control = 1u;
-        if (hw.cull_enabled) transform_control |= 2u;
-        if (hw.accept_counter_clockwise) transform_control |= 4u;
-        if (hw.depth_clip_enabled) transform_control |= 8u;
-
-        auto packed_to_color = [](std::uint32_t rgba) noexcept {
-            return Color{static_cast<std::uint8_t>(rgba & 0xFFu),
-                         static_cast<std::uint8_t>((rgba >> 8u) & 0xFFu),
-                         static_cast<std::uint8_t>((rgba >> 16u) & 0xFFu),
-                         static_cast<std::uint8_t>((rgba >> 24u) & 0xFFu)};
-        };
-        auto finalize_vertex = [&](GeGpuVertex vertex) {
-            Color color = packed_to_color(vertex.rgba);
-            if (gpu_force_white_vertex_colors_enabled()) {
-                color = Color{255u, 255u, 255u, 255u};
-            } else if (gpu_geometry_debug_colors_enabled()) {
-                color = gpu_draw_debug_color(effective_draw);
-            } else if (effective_draw.texture_enabled && !sampled_texture_ready) {
-                color = gpu_texture_debug_color(effective_draw, color);
-            }
-            vertex.rgba = pack_gpu_color(color);
-            vertex.alpha_control = alpha_control;
-            vertex.texture_control = 0u;  // backend fills current texture function.
-            vertex.texture_env = effective_draw.texture_env;
-            vertex.fog_control = fog_control;
-            vertex.transform_control = transform_control;
-            return vertex;
-        };
-
-        // Stage 43: smooth shading no longer copies the entire decoded vertex
-        // vector into a second submission vector. The decoded storage is private
-        // to this draw, so finalize it in place. Flat shading still needs
-        // triangle-local duplication because provoking-vertex colour semantics
-        // intentionally assign one colour to all three compact model vertices.
-        if (!flat_shading) {
-            for (GeGpuVertex &vertex : decoded_vertices)
-                vertex = finalize_vertex(vertex);
-
-            // The most common model path -- non-indexed PSP TRIANGLES -- is
-            // already an exact triangle stream. Do not manufacture and upload
-            // 0,1,2,3,... uint32 indices merely to call vkCmdDrawIndexed. An
-            // empty index span tells the backend to merge/submit it with vkCmdDraw.
-            if (direct_nonindexed_gpu_draw_enabled() &&
-                !indexed && primitive == 3u && (count % 3u) == 0u &&
-                decoded_vertices.size() == count) {
-                if (collect_diagnostic_stats) stats.triangles += count / 3u;
-                {
-                    PhaseTimer accumulate_timer(g_ge_gpu_accumulate_ns);
-                    ge_gpu_backend_accumulate_hardware_triangles(
-                        effective_draw, hw, decoded_vertices, {});
-                }
-                advance_stream();
-                return true;
-            }
-        }
-        const auto occurrence_index = [&](std::size_t i) -> std::uint32_t {
-            if (!indexed) return static_cast<std::uint32_t>(i);
-            if (contiguous_decode) return occurrence_indices[i] - contiguous_first;
-            return occurrence_remap[i];
-        };
-        auto emit_triangle = [&](std::uint32_t ia, std::uint32_t ib, std::uint32_t ic) {
-            if (flat_shading) {
-                GeGpuVertex a = decoded_vertices[ia];
-                GeGpuVertex b = decoded_vertices[ib];
-                GeGpuVertex c = decoded_vertices[ic];
-                const std::uint32_t flat_color = c.rgba;
-                a.rgba = b.rgba = c.rgba = flat_color;
-                const std::uint32_t base = static_cast<std::uint32_t>(submitted_vertices.size());
-                submitted_vertices.push_back(finalize_vertex(a));
-                submitted_vertices.push_back(finalize_vertex(b));
-                submitted_vertices.push_back(finalize_vertex(c));
-                triangle_indices.push_back(base + 0u);
-                triangle_indices.push_back(base + 1u);
-                triangle_indices.push_back(base + 2u);
-                ++stats.flat_shaded_primitives;
-            } else {
-                triangle_indices.push_back(ia);
-                triangle_indices.push_back(ib);
-                triangle_indices.push_back(ic);
-            }
-            if (collect_diagnostic_stats) ++stats.triangles;
-        };
-
-        const std::size_t triangle_count = primitive == 3u ? count / 3u
-            : (count > 2u ? count - 2u : 0u);
-        triangle_indices.reserve(triangle_count * 3u);
-        if (flat_shading) submitted_vertices.reserve(triangle_count * 3u);
-        if (primitive == 3u) {
-            for (std::size_t i = 0u; i + 2u < count; i += 3u)
-                emit_triangle(occurrence_index(i), occurrence_index(i + 1u),
-                              occurrence_index(i + 2u));
-        } else if (primitive == 4u) {
-            for (std::size_t i = 0u; i + 2u < count; ++i) {
-                if ((i & 1u) == 0u)
-                    emit_triangle(occurrence_index(i), occurrence_index(i + 1u),
-                                  occurrence_index(i + 2u));
-                else
-                    emit_triangle(occurrence_index(i + 1u), occurrence_index(i),
-                                  occurrence_index(i + 2u));
-            }
-        } else {
-            for (std::size_t i = 1u; i + 1u < count; ++i)
-                emit_triangle(occurrence_index(0u), occurrence_index(i),
-                              occurrence_index(i + 1u));
-        }
-
-        {
-            PhaseTimer accumulate_timer(g_ge_gpu_accumulate_ns);
-            const std::span<const GeGpuVertex> upload_vertices = flat_shading
-                ? std::span<const GeGpuVertex>(submitted_vertices)
-                : std::span<const GeGpuVertex>(decoded_vertices);
-            // This fallback explicitly materializes triangles above (including
-            // strips/fans), so submit it as a list. Packed/raw fast paths return
-            // earlier and preserve native strip topology.
-            GeGpuHardwareTransform fallback_hw = hw;
-            fallback_hw.primitive = 3u;
-            ge_gpu_backend_accumulate_hardware_triangles(
-                effective_draw, fallback_hw, upload_vertices, triangle_indices);
-        }
+#endif
+        if (!run_hardware_draw(memory, inputs, stats, collect_diagnostic_stats, error)) return false;
         advance_stream();
         return true;
     }
@@ -4837,7 +5174,7 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
         PhaseTimer vertex_timer(g_ge_vertex_decode_ns);
         vertices.clear();
         vertices.reserve(count);
-        const IndexStreamReader draw_indices =
+        const auto draw_indices =
             make_index_reader(memory, index_address, layout.index_type, count);
         for (std::uint32_t i = 0u; i < count; ++i) {
             const std::uint32_t index = draw_indices(i);

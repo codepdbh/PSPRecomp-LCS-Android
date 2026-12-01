@@ -30,6 +30,19 @@ enum class InternalResolutionMode : std::uint8_t {
     Desktop,
 };
 
+// Texture sampling (Vulkan): as each draw asks, or forced for every texture.
+enum class TextureFilterMode : std::uint8_t {
+    Auto,
+    Linear,
+    Nearest,
+};
+
+// How the rendered frame is scaled to the window (Vulkan swapchain present).
+enum class Upscaler : std::uint8_t {
+    Bilinear,
+    Fsr,     // AMD FidelityFX Super Resolution 1.0 (EASU)
+};
+
 enum class RenderingBackend : std::uint8_t {
     Software,
     DirectX12,
@@ -109,15 +122,29 @@ struct RenderingConfiguration {
     std::uint32_t internal_width{960u};
     std::uint32_t internal_height{544u};
     // Anisotropic sampling of the game's own mip chain, 1 to 16. The PSP had
-    // none, so 1 is what the parity presets keep. Only applies to the DirectX 12
-    // backend, and only to mipmapped world textures.
+    // none, so 1 is what the parity presets keep. DirectX 12 and Vulkan.
     std::uint32_t anisotropic_filtering{1u};
+    // Vulkan: texture filtering forced for every draw, or as the game asks.
+    TextureFilterMode texture_filter{TextureFilterMode::Auto};
+    // Vulkan: sample the game's own mip levels (trilinear) when it has them.
+    bool mipmaps{true};
+    // Vulkan post-processing at present time, after PPSSPP's: FXAA on the
+    // rendered frame, its scaling to the window (FSR 1 or bilinear), and
+    // contrast-adaptive sharpening (FSR's RCAS) of the result, 0-100.
+    bool fxaa{false};
+    Upscaler upscaler{Upscaler::Bilinear};
+    std::uint32_t sharpening{0u};
     // Multisample count for the 3D render target: 1, 2, 4, 8 or 16. Unlike the
     // other image-quality options this defaults to on, because it is the one
     // that fixes geometric aliasing at the source rather than after the fact.
     // Clamped down to what the adapter reports for the colour and depth
     // formats actually in use.
+#if defined(__ANDROID__)
+    // Off on phones: a tiler resolves it cheaply, but not for free.
+    std::uint32_t msaa{1u};
+#else
     std::uint32_t msaa{4u};
+#endif
     // Depth buffer precision in bits: 16, 24 or 32.
     //
     // 16 is what the PSP had, but the console rasterized at 480x272; at desktop
@@ -315,6 +342,9 @@ struct VcsConfiguration {
 void initialize_vcs_configuration(const std::filesystem::path &executable_directory);
 
 [[nodiscard]] const VcsConfiguration &vcs_configuration();
+// Re-reads the INI's image options (texture filter, anisotropy, MSAA, FXAA,
+// upscaler, sharpening), the settings the renderer can change while running.
+void reload_vcs_image_options();
 [[nodiscard]] const char *display_resolution_mode_name(DisplayResolutionMode mode) noexcept;
 [[nodiscard]] const char *display_aspect_mode_name(DisplayAspectMode mode) noexcept;
 [[nodiscard]] const char *display_upscale_filter_name(DisplayUpscaleFilter filter) noexcept;

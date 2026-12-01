@@ -113,6 +113,17 @@ if(ANDROID)
         "${VCS_PROFILE_DIR}/generated/generated_unit_0102.cpp"
         PROPERTIES COMPILE_OPTIONS "-O1;-g0")
 endif()
+# LCS: the units that carry most of the game's own CPU time while driving
+# (simpleperf on a Snapdragon 865), built at -O3. The list above is VCS's.
+if(ANDROID AND PSPRECOMP_GUEST_TITLE STREQUAL "lcs")
+    set(LCS_HOT_UNIT_IDS 0169 0179 0048 0170 0111 0132 0044 0133 0112 0138 0084 0108)
+    foreach(LCS_UNIT_ID IN LISTS LCS_HOT_UNIT_IDS)
+        set(LCS_UNIT_SOURCE "${VCS_GENERATED_DIR}/generated_unit_${LCS_UNIT_ID}.cpp")
+        if(EXISTS "${LCS_UNIT_SOURCE}")
+            set_source_files_properties("${LCS_UNIT_SOURCE}" PROPERTIES COMPILE_OPTIONS "-O3;-g0")
+        endif()
+    endforeach()
+endif()
 
 if(MSVC AND PSPRECOMP_NATIVE_AVX2)
     # MSVC 19.44's AVX2 optimizer crashes (C1001/c2.dll) on this translation
@@ -142,6 +153,7 @@ set(VCS_HDR_POST_SOURCE host/vcs_hdr_post_dx12_stub.cpp)
 set(VCS_HOST_SOURCES
     host/vcs_bootstrap_paths.cpp
     host/vcs_profile.cpp
+    host/vcs_game_fs.cpp
     host/vcs_native_fast_paths.cpp
     host/framebuffer_capture.cpp
     host/display_window.cpp
@@ -168,6 +180,7 @@ set(VCS_HOST_SOURCES
 if(ANDROID)
     add_library(vcs_guest_core STATIC
         host/vcs_profile.cpp
+        host/vcs_game_fs.cpp
         host/vcs_native_fast_paths.cpp
         host/framebuffer_capture.cpp
         host/vcs_config.cpp
@@ -182,6 +195,8 @@ if(ANDROID)
         host/vcs_hdr_post_dx12_stub.cpp
         host/ge_renderer.cpp
         host/ge_gpu_backend_vulkan.cpp
+        host/vulkan_driver_android.cpp
+        host/volk_android.cpp
         host/display_window_android.cpp
         host/audio_output_android.cpp
         host/vcs_media_decoder_android.cpp
@@ -192,10 +207,14 @@ if(ANDROID)
         "${VCS_GENERATED_DIR}"
         "${VCS_PROFILE_DIR}/third_party/ffmpeg/include"
         "${VCS_PROFILE_DIR}/third_party/at3_standalone"
+        "${VCS_PROFILE_DIR}/third_party/volk"
     )
     if(PSPRECOMP_GUEST_TITLE STREQUAL "lcs")
         target_compile_definitions(vcs_guest_core PRIVATE PSPRECOMP_TITLE_LCS=1)
     endif()
+    # volk loads vkCreateAndroidSurfaceKHR only with the platform enabled; the
+    # Vulkan backend presents straight to the app's window through it.
+    target_compile_definitions(vcs_guest_core PRIVATE VK_USE_PLATFORM_ANDROID_KHR=1)
     # ATRAC3/ATRAC3+ decoding for the media HLE (vcs_media_decoder_android.cpp):
     # PPSSPP's standalone extraction of FFmpeg's decoders, LGPL 2.1+. The
     # desktop build gets the same codecs from its FFmpeg libraries instead.
@@ -214,9 +233,24 @@ if(ANDROID)
     target_compile_options(vcs_at3_standalone PRIVATE -O2 -w)
     target_link_libraries(vcs_at3_standalone PRIVATE log)
     set_target_properties(vcs_at3_standalone PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    # Vulkan is reached through volk (dlopen of the system libvulkan.so, or a
+    # custom driver loaded by libadrenotools), so it is not linked here.
     target_link_libraries(vcs_guest_core PRIVATE psprecomp_core vcs_at3_standalone ${CMAKE_DL_LIBS}
-                          android log aaudio vulkan)
+                          android log aaudio z)
+    # The game read straight from a CSO image (vcs_game_fs.cpp) inflates its
+    # blocks with the platform's zlib.
+    target_compile_definitions(vcs_guest_core PRIVATE VCS_HAVE_ZLIB=1)
     set_target_properties(vcs_guest_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    # Custom GPU drivers (Turnip, newer Qualcomm builds) through libadrenotools,
+    # BSD-2-Clause. It supports arm64 only; the 32-bit APK keeps the system driver.
+    # Its hook libraries (libmain_hook.so, libhook_impl.so, ...) are shared
+    # libraries the APK carries in nativeLibraryDir, hence useLegacyPackaging.
+    if(ANDROID_ABI STREQUAL "arm64-v8a")
+        add_subdirectory("${VCS_PROFILE_DIR}/third_party/libadrenotools"
+                         "${CMAKE_CURRENT_BINARY_DIR}/libadrenotools")
+        target_link_libraries(vcs_guest_core PRIVATE adrenotools)
+        target_compile_definitions(vcs_guest_core PRIVATE VCS_HAVE_ADRENOTOOLS=1)
+    endif()
     return()
 endif()
 

@@ -30,4 +30,7 @@ void report_present_stats();
 // the game's next vblank. Thread-safe; blocks until done, or a few seconds if
 // the game is not running. `message` is a user-facing result in Spanish.
 bool save_state_request(bool save, const std::filesystem::path &file, std::string &message);
+// Pauses the game at its next vblank until set_game_paused(false): the app went
+// to the background or the screen was locked. Stopping the game also resumes it.
+void set_game_paused(bool paused);
 }

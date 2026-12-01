@@ -1,0 +1,2 @@
+volk f2a16e3e19c2349b873343b2dc38a1d4c25af23a (tag vulkan-sdk-1.3.275.0), matching the NDK r28 Vulkan headers (VK_HEADER_VERSION 275).
+Source: https://github.com/zeux/volk

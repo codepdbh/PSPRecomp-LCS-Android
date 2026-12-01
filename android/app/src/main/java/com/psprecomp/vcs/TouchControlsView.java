@@ -172,6 +172,17 @@ final class TouchControlsView extends View {
     // controls back (and is swallowed, so it does not also press something).
     private boolean hidden;
 
+    /** Touch controls: hidden while a controller is used, always shown, or off. */
+    static final int MODE_AUTO = 0, MODE_ALWAYS = 1, MODE_OFF = 2;
+    private int mode = MODE_AUTO;
+
+    void setMode(int mode) {
+        this.mode = mode;
+        releaseAll();
+        hidden = false;
+        invalidate();
+    }
+
     // Editor state.
     private boolean editMode;
     private int selectedGroup = G_FACE;
@@ -375,7 +386,7 @@ final class TouchControlsView extends View {
 
     /** Called when a gamepad is used: get the touch controls out of the way. */
     void hideForController() {
-        if (hidden || editMode) return;
+        if (hidden || editMode || mode != MODE_AUTO) return;
         releaseAll();
         hidden = true;
         invalidate();
@@ -475,6 +486,7 @@ final class TouchControlsView extends View {
     // --- Touch -----------------------------------------------------------------------------
 
     @Override public boolean onTouchEvent(MotionEvent event) {
+        if (mode == MODE_OFF && !editMode) return false;
         if (hidden) {
             if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
                 hidden = false;
@@ -693,7 +705,7 @@ final class TouchControlsView extends View {
 
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
-        if (hidden) return;
+        if (hidden || (mode == MODE_OFF && !editMode)) return;
         if (editMode) {
             fill.setStyle(Paint.Style.FILL);
             fill.setColor(0x66000000);
@@ -721,12 +733,12 @@ final class TouchControlsView extends View {
 
         drawToolbarButton(canvas, editShrink, "−", false);
         drawToolbarButton(canvas, editGrow, "+", false);
-        drawToolbarButton(canvas, editReset, "Restablecer", false);
-        drawToolbarButton(canvas, editDone, "Listo", true);
+        drawToolbarButton(canvas, editReset, getContext().getString(R.string.edit_reset), false);
+        drawToolbarButton(canvas, editDone, getContext().getString(R.string.edit_done), true);
 
         text.setColor(0xFFFFFFFF);
         text.setTextSize(getHeight() * 0.035f);
-        canvas.drawText("Arrastra un control para moverlo. − / + cambian el tamaño del seleccionado.",
+        canvas.drawText(getContext().getString(R.string.edit_hint),
             (editShrink.left + editDone.right) / 2f, editShrink.top - getHeight() * 0.04f, text);
     }
 

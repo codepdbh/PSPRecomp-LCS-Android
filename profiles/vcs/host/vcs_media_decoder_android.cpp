@@ -1,3 +1,4 @@
+#include "vcs_game_fs.hpp"
 #include "vcs_media_decoder.hpp"
 
 #include "at3_decoders.h"
@@ -37,6 +38,10 @@ std::uint32_t le32(const std::uint8_t *p) {
 
 std::vector<std::uint8_t> read_file(const std::filesystem::path &path) {
     std::vector<std::uint8_t> bytes;
+    if (game_fs::inside(path)) {
+        if (!game_fs::read_file(path, bytes)) bytes.clear();
+        return bytes;
+    }
     std::FILE *file = std::fopen(path.string().c_str(), "rb");
     if (file == nullptr) return bytes;
     std::fseek(file, 0, SEEK_END);
