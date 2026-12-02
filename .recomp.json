@@ -1,22 +1,21 @@
 {
   "$schema": "https://recomp.fyi/schema/v1.json",
-  "game": "Grand Theft Auto: Vice City Stories",
+  "game": "Grand Theft Auto: Liberty City Stories",
   "system": "PSP",
   "type": "recomp",
-  "project": "PSPRecomp Vice City Stories Android",
+  "project": "PSPRecomp Liberty City Stories Android",
   "status": "released",
   "targets": [
-    "Android",
-    "Windows"
+    "Android"
   ],
-  "approach": "Static Allegrex-to-C++ recompilation using PSPRecomp with native Vulkan rendering on Android.",
+  "approach": "Static Allegrex-to-C++ recompilation using PSPRecomp, sharing the VCS Android runtime and Vulkan renderer.",
   "maintainers": [
     {
       "name": "codepdbh",
       "link": "https://github.com/codepdbh"
     }
   ],
-  "notes": "Android adaptation based on PSPRecomp, with public ARM64 and ARMv7 beta APKs, touch controls, audio, graphics settings and save states. Remaining compatibility issues are documented in the repository.",
+  "notes": "Public ARM64 beta APKs. City rendering, audio, touch controls and shared runtime features are available. Loading-logo distortion and missing multiplayer remain. This repository extends the VCS profile for Liberty City Stories.",
   "toolchain": "PSPRecomp",
   "links": [
     {
@@ -26,6 +25,6 @@
   ],
   "original": {
     "region": "USA",
-    "serial": "ULUS10160"
+    "serial": "ULUS10041"
   }
 }
